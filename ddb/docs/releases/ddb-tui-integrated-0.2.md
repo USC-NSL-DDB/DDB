@@ -1,10 +1,12 @@
-# DDB/ddb-tui integrated workflow 0.1 release notes
+# DDB 0.2.0 release notes
 
-Status: release candidate; not eligible for official open-source publication until
-a project `LICENSE` file is selected and added.
+This release pairs DDB 0.2.0 with the independently versioned ddb-tui 0.1.0.
 
 ## Highlights
 
+- LLDB joins GDB and Mock behind a shared debugger interface.
+- Python and TypeScript SDKs let custom clients use public API v2.
+- Execution guards reject stale commands after a session resumes or stops again.
 - `ddb tui CONFIG` and direct `ddb-tui CONFIG` provide the same one-command,
   authenticated managed debugger workflow for local and distributed sessions.
 - `ddb tui launch -- PROGRAM` and `ddb tui attach --pid PID` add conventional
@@ -37,7 +39,7 @@ an optional per-session `on_exit` override with the global field as fallback.
 
 ## Compatibility
 
-- DDB: 0.1.15
+- DDB: 0.2.0
 - ddb-tui: 0.1.0
 - Managed API: v2 over HTTP/ProtoJSON
 - Schema range: `>=2.0.0, <3.0.0`
@@ -65,7 +67,7 @@ not a portable DDB frontend API.
 
 ## Verification
 
-The release candidate is gated by workspace/unit tests, fifty concurrent port-zero
+The integrated workflow verification suite covers workspace/unit tests, fifty concurrent port-zero
 starts, structured startup failures, Mock/GDB/LLDB PTY workflows, launch/attach
 lifecycle checks, distributed partial readiness, signal/crash/token fault tests,
 public API security/conformance, an isolated dispatcher p95 gate, reproducible

@@ -149,7 +149,7 @@ cross the same public API available to community clients:
 - [extension authoring](ddb/docs/api/extension-authoring.md)
 - [two-binary/one-command ADR](ddb/docs/api/adr/0006-two-binaries-one-command.md)
 - [integrated debugger user guide](ddb/docs/ddb-tui-user-guide.md)
-- [integrated 0.1 release notes](ddb/docs/releases/ddb-tui-integrated-0.1.md)
+- [DDB 0.2.0 release notes](ddb/docs/releases/ddb-tui-integrated-0.2.md)
 - compatible [API v1](ddb/docs/api-v1.md) and MI-shaped stdin surfaces
 
 Protobuf is the canonical v2 semantic contract. HTTP/ProtoJSON is mandatory;

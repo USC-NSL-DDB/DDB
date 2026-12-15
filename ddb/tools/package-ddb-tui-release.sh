@@ -45,7 +45,7 @@ install -m 0644 "${release_repo_root}/ddb-tui/README.md" \
   "${bundle_root}/docs/ddb-tui.md"
 install -m 0644 "${release_ddb_root}/docs/ddb-tui-user-guide.md" \
   "${bundle_root}/docs/user-guide.md"
-install -m 0644 "${release_ddb_root}/docs/releases/ddb-tui-integrated-0.1.md" \
+install -m 0644 "${release_ddb_root}/docs/releases/ddb-tui-integrated-0.2.md" \
   "${bundle_root}/docs/release-notes.md"
 install -m 0644 \
   "${release_ddb_root}/docs/ddb-tui-integrated-usability-readiness-2026-08-15.md" \
