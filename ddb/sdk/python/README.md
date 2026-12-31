@@ -44,7 +44,8 @@ cargo run -p ddb-api-codegen -- generate
 ## Compare live native workers
 
 Start a backend with `ddb serve ./debug.yaml` and configure a [CONTROL
-token](../../docs/api/security.md). In a separate terminal, run the following
+token](https://github.com/USC-NSL-DDB/DDB/blob/dev/ddb/docs/api/security.md).
+In a separate terminal, run the following
 from the Rust workspace (`ddb/`) with `DDB_API_TOKEN` set to that token.
 This example assumes that two native workers are already stopped and expose
 the same global variable `queue_depth`.
