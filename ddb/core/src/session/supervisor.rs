@@ -53,6 +53,12 @@ pub(crate) struct SessionSupervisor {
 }
 
 impl SessionSupervisor {
+    pub(crate) fn retire_discovered(&self, sid: u64) {
+        self.lifecycle
+            .bind(sid)
+            .terminate(lifecycle::SessionTerminationCause::ProviderDeparture);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: Arc<Config>,

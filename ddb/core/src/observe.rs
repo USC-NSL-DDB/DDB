@@ -22,6 +22,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+// Separate opt-in attachment mode that consumes the same snapshot protocol.
+pub(crate) mod follow;
+
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const REQUEST: &[u8] = b"{\"version\":1,\"operation\":\"snapshot\"}\n";
 
