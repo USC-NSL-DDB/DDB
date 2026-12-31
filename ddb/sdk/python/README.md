@@ -40,3 +40,35 @@ from the Rust workspace with:
 ```bash
 cargo run -p ddb-api-codegen -- generate
 ```
+
+## Compare live native workers
+
+Start a backend with `ddb serve ./debug.yaml` and configure a [CONTROL
+token](../../docs/api/security.md). In a separate terminal, run the following
+from the Rust workspace (`ddb/`) with `DDB_API_TOKEN` set to that token.
+This example assumes that two native workers are already stopped and expose
+the same global variable `queue_depth`.
+
+```bash
+export PYTHONPATH="$PWD/sdk/python/src"
+export DDB_ENDPOINT=http://127.0.0.1:5000
+export DDB_WATCH='{"queue_depth":"queue_depth"}'
+ddb observe --provider ./sdk/python/examples/native_observations.py --json
+```
+
+Set `DDB_WATCH` to a JSON object mapping observation names to trusted
+debugger expressions. DDB evaluates each expression in the innermost frame
+of the sole stopped thread or, for multiple stopped threads, the selected
+one. Evaluation can execute target code. Use side-effect-free reads.
+The provider issues no pause or resume commands. CLI selection filters the
+returned observations after evaluation, so use a backend containing only
+the sessions you intend to inspect.
+
+The JSON output preserves debugger-formatted strings and includes thread,
+execution identity and revision in each target's attributes. The provider
+checks the stop before inspection and after each evaluation. A running
+session, ambiguous thread, changed stop or failed evaluation produces an
+error on that target and discards its partial values. A successful comparison
+is best effort because each session is inspected independently. Use
+`--samples 2 --interval-ms 500` to repeat or increase `--timeout-ms` for
+slow remote sessions.
