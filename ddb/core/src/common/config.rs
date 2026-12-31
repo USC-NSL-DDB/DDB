@@ -323,6 +323,13 @@ pub struct Conf {
     pub on_exit: OnExit,
     #[serde(default = "default_auto_shutdown")]
     pub auto_shutdown: bool, // whether to auto shutdown the DDB when all debuggee processes exit.
+    /// Trusted local helper for dynamic GDB attachment to a single group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_symbols: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_group: Option<String>,
     #[serde(default = "default_api_svr_port")]
     pub api_server_port: u16,
     /// Address for the HTTP API listener. Remote addresses are rejected by
@@ -381,6 +388,9 @@ impl Default for Conf {
             sudo: false,
             on_exit: OnExit::default(),
             auto_shutdown: true,
+            follow_provider: None,
+            follow_symbols: None,
+            follow_group: None,
             api_server_port: default_vals::DEFAULT_API_SVR_PORT,
             api_server_bind: default_api_server_bind(),
             api_grpc_preview_port: None,
