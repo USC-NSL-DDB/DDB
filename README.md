@@ -43,6 +43,10 @@ defaults to detaching and leaving the original process alive.
 
 ## Backend ownership modes
 
+Use `ddb observe --provider ./workers.py --samples 3` to sample external
+providers and compare values across worker instances. See the
+[provider protocol and runnable example](ddb/docs/api/observation-providers.md).
+
 Use managed mode for ordinary local and distributed debugging:
 
 ```text

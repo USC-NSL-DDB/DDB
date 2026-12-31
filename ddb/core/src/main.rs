@@ -13,6 +13,7 @@ mod global;
 mod launcher_dispatch;
 mod logging;
 mod notification;
+mod observe;
 mod plugin;
 mod session;
 mod setup;
@@ -59,6 +60,12 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Observe(options)) => {
+            if args.config.is_some() {
+                anyhow::bail!("observe does not take a root configuration path");
+            }
+            observe::run(options).await
+        }
         Some(Command::Tui(tui)) => {
             let status = launcher_dispatch::dispatch(&tui)?;
             if status != 0 {

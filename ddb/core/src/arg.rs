@@ -40,6 +40,8 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Collect and compare observations from external providers.
+    Observe(crate::observe::Options),
     /// Run DDB as an API service without the stdin command loop.
     Serve(ServeArgs),
     /// Start the companion ddb-tui frontend.
