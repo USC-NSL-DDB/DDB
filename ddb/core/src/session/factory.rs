@@ -18,6 +18,29 @@ pub(crate) fn validate_static_session_config(
     config: &Config,
     session: &StaticSessionConfig,
 ) -> Result<()> {
+    if let Some(argv) = &session.gdb_remote_pipe {
+        if !matches!(config.conf.debugger.backend, DebuggerBackendKind::Gdb)
+            || session.start_mode != StaticSessionStartMode::Attach
+            || config.conf.sudo
+            || !session.binary_args.is_empty()
+            || session.stop_at_entry
+            || !matches!(
+                session.on_exit.as_ref().unwrap_or(&config.conf.on_exit),
+                crate::common::config::OnExit::DETACH
+            )
+        {
+            bail!("gdb_remote_pipe requires unprivileged GDB attach with detach on exit and no launch options");
+        }
+        if argv.first().is_none_or(|s| s.trim().is_empty())
+            || argv.iter().any(|arg| arg.contains(['\r', '\n', '\0']))
+        {
+            bail!("gdb_remote_pipe requires an executable and single-line arguments");
+        }
+        if !session.binary_path.is_empty() && !std::path::Path::new(&session.binary_path).is_file()
+        {
+            bail!("gdb_remote_pipe binary_path must be a local symbol file");
+        }
+    }
     match config.conf.debugger.backend {
         DebuggerBackendKind::Mock => Ok(()),
         DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb => match session.start_mode {
@@ -192,7 +215,13 @@ impl SessionFactory {
             DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb => {
                 let mode = match session.start_mode {
                     StaticSessionStartMode::Attach => {
-                        SessionMode::Local(SessionStart::Attach(session.pid))
+                        SessionMode::Local(match session.gdb_remote_pipe {
+                            Some(argv) => SessionStart::GdbPipe {
+                                argv,
+                                symbols: session.binary_path,
+                            },
+                            None => SessionStart::Attach(session.pid),
+                        })
                     }
                     StaticSessionStartMode::Binary => SessionMode::Local(SessionStart::Binary {
                         path: session.binary_path,
@@ -213,6 +242,31 @@ mod tests {
     use std::{collections::HashMap, net::Ipv4Addr};
 
     use super::*;
+
+    #[test]
+    fn pipe_attach_rejects_launch_privilege_and_malformed_argv() {
+        let mut config = Config::default();
+        config.conf.debugger.backend = DebuggerBackendKind::Gdb;
+        let mut session = StaticSessionConfig {
+            pid: 1,
+            gdb_remote_pipe: Some(vec!["transport".into(), "pod name".into()]),
+            ..Default::default()
+        };
+        assert!(validate_static_session_config(&config, &session).is_ok());
+        config.conf.sudo = true;
+        assert!(validate_static_session_config(&config, &session).is_err());
+        config.conf.sudo = false;
+        session.on_exit = Some(crate::common::config::OnExit::KILL);
+        assert!(validate_static_session_config(&config, &session).is_err());
+        session.on_exit = None;
+        session.start_mode = StaticSessionStartMode::Binary;
+        assert!(validate_static_session_config(&config, &session).is_err());
+        session.start_mode = StaticSessionStartMode::Attach;
+        for argv in [vec![], vec!["".into()], vec!["command\nnext".into()]] {
+            session.gdb_remote_pipe = Some(argv);
+            assert!(validate_static_session_config(&config, &session).is_err());
+        }
+    }
     use crate::{
         cmd_flow::breakpoint::BreakpointEventPublisher, notification::NotificationManager,
         state::RuntimeModel,

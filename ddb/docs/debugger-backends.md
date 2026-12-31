@@ -289,3 +289,32 @@ warmup policy; do not treat moving work across that boundary as eliminating it.
 Do not add a second parse/serialize cycle between `DebuggerProtocol` and
 command flow. If a backend requires a bridge, its structured output should map
 directly to the neutral record schema.
+
+## Attach through a local GDB remote pipe
+
+With GDB on the developer machine, each static attach session can run a
+trusted transport helper that speaks the GDB remote serial protocol on
+standard input and output. The helper chooses and verifies the process.
+For a container, verify the selected Pod UID, container incarnation, process
+start time and executable identity before starting gdbserver in the container.
+
+```yaml
+Conf:
+  on_exit: detach
+StaticSessions:
+  - tag: worker-1
+    start_mode: attach
+    pid: 1234
+    binary_path: /local/symbols/worker
+    gdb_remote_pipe: ["/usr/bin/gdbserver", "--attach", "-", "1234"]
+```
+
+Start with `ddb tui config.yaml` or `ddb serve config.yaml`. Replace 1234
+and the symbol file for your own test process. The example runs gdbserver
+locally. A remote helper may use the same pipe with a different argv.
+The required positive pid describes the intended target. GDB executes the
+supplied argv, which must select that PID itself. DDB never adds a second
+local attach. Optional binary_path loads matching local symbols first.
+Only use trusted configurations and helpers. GDB runs each pipe through a
+shell with each argument individually quoted. DDB rejects multiline arguments,
+sudo, binary launch, other debugger backends and kill-on-exit in this mode.
