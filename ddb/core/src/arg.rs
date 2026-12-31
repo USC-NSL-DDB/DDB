@@ -40,6 +40,8 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Stream attributed execution events and capture matching target state.
+    Events(crate::observe::events::Options),
     /// Collect and compare observations from external providers.
     Observe(crate::observe::Options),
     /// Run DDB as an API service without the stdin command loop.

@@ -60,6 +60,13 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Events(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "events does not take a configuration path"
+            );
+            observe::events::run(options).await
+        }
         Some(Command::Observe(options)) => {
             if args.config.is_some() {
                 anyhow::bail!("observe does not take a root configuration path");

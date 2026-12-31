@@ -41,11 +41,17 @@ ddb tui attach --backend gdb --pid 12345
 Launch defaults to killing the launched program when the TUI exits. Attach
 defaults to detaching and leaving the original process alive.
 
-## Backend ownership modes
+## External providers
 
 Use `ddb observe --provider ./workers.py --samples 3` to sample external
 providers and compare values across worker instances. See the
 [provider protocol and runnable example](ddb/docs/api/observation-providers.md).
+
+Use `ddb events --provider ./worker-events --json` for a stream of
+execution events. [Event rules](ddb/docs/api/events.md) can capture
+the same process on a warning.
+
+## Backend ownership modes
 
 Use managed mode for ordinary local and distributed debugging:
 

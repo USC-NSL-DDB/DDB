@@ -1,25 +1,22 @@
-//! Read-only, one-shot external providers. No debugger control is delegated.
+//! Shared snapshot and event ingestion for local providers.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use futures::future::join_all;
-use nix::{
-    sys::signal::{killpg, Signal},
-    unistd::Pid,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    io::AsyncReadExt,
     time::{sleep, timeout},
 };
+
+pub(crate) mod events;
+mod provider;
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const REQUEST: &[u8] = b"{\"version\":1,\"operation\":\"snapshot\"}\n";
@@ -108,13 +105,7 @@ fn now_ms() -> u128 {
 fn decode(bytes: &[u8]) -> Result<Response> {
     let mut response: Response = serde_json::from_slice(bytes).context("invalid snapshot")?;
     ensure!(response.version == 1, "unsupported provider version");
-    ensure!(
-        response.provider.len() <= 255
-            && response.provider.contains('.')
-            && response.provider.split('.').all(|part| !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
-        "expected a dotted provider name"
-    );
+    provider::validate_name(&response.provider)?;
     let mut ids = BTreeSet::new();
     for target in &mut response.targets {
         ensure!(
@@ -134,48 +125,17 @@ fn decode(bytes: &[u8]) -> Result<Response> {
     Ok(response)
 }
 
-// Killing just the immediate process leaves pipe-holding helpers running
-// when a caller cancels a sample. A waited child has no id, so a reused
-// process group is never signalled.
-struct ProviderProcess(tokio::process::Child);
-
-impl Drop for ProviderProcess {
-    fn drop(&mut self) {
-        if let Some(id) = self.0.id() {
-            let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
-        }
-    }
-}
-
 async fn collect(path: &Path, deadline: Duration) -> Result<Response> {
-    let mut process = ProviderProcess(
-        Command::new(path)
-            .process_group(0)
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("cannot start provider")?,
-    );
-    let child = &mut process.0;
     let exchange = async {
-        let mut input = child.stdin.take().context("missing provider input")?;
-        input.write_all(REQUEST).await?;
-        drop(input);
-        let mut output = child
-            .stdout
-            .take()
-            .context("missing provider output")?
-            .take(MAX_RESPONSE + 1);
+        let (mut process, stdout) = provider::ProviderProcess::start(path, REQUEST).await?;
+        let mut output = stdout.take(MAX_RESPONSE + 1);
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await?;
         ensure!(
             bytes.len() as u64 <= MAX_RESPONSE,
             "provider response exceeds 4 MiB"
         );
-        let status = child.wait().await?;
-        ensure!(status.success(), "provider exited with {status}");
+        process.finish().await?;
         decode(&bytes)
     };
     timeout(deadline, exchange)
@@ -258,13 +218,17 @@ impl Capture {
 }
 
 pub async fn run(options: Options) -> Result<()> {
+    interruptible(sample(options)).await
+}
+
+async fn interruptible(work: impl std::future::Future<Output = Result<()>>) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         _ = interrupt.recv() => bail!("observation interrupted"),
         _ = terminate.recv() => bail!("observation terminated"),
-        result = sample(options) => result,
+        result = work => result,
     }
 }
 
