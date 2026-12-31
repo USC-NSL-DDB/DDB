@@ -49,7 +49,8 @@ providers and compare values across worker instances. See the
 
 Use `ddb events --provider ./worker-events --json` for a stream of
 execution events. [Event rules](ddb/docs/api/events.md) can capture
-the same process on a warning.
+the same process on a warning. Use `ddb follow --from events.ndjson --context ID`
+to navigate from an attempt to its recorded handler.
 
 ## Backend ownership modes
 

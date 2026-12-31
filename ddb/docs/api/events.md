@@ -28,7 +28,7 @@ print(json.dumps({
 }), flush=True)
 ```
 
-Keep one dotted provider name and one unique epoch per stream. Scope each context to that pair. Use a distinct context per attempt, even for retries sharing a trace. The target must match the immutable ID from the snapshot provider. The eight fields through `context` are required. The following fields are optional.
+Keep one dotted provider name and one unique epoch per stream. Scope each context to that pair. Use a distinct context per attempt, even for retries sharing a trace. The target must match the immutable ID from the snapshot provider. Include `version`, `provider`, `epoch`, `seq`, `kind`, `target` and `context` in every event. The following fields are optional.
 
 | Field | Meaning |
 | --- | --- |
@@ -42,6 +42,29 @@ Keep one dotted provider name and one unique epoch per stream. Scope each contex
 ## Delivery and failure
 
 - Start `seq` at 1 and increase by one. DDB suppresses duplicate or lower sequence numbers and repeated keys before applying rules. Sequence gaps appear on stderr and on the next matching record as `gap`. Missing events cannot be recovered by resending lower numbers. Restarting the command resets deduplication.
-- Every JSON output line carries `event`, `received_ms`, `gap` and, when requested, `capture`. The capture records start and finish times. Only a successful `captured` result contains a target. Check `missing`, `provider_mismatch`, `failed` and `stale` explicitly. Missing or future timestamps fail a freshness check. Filtering runs locally and cannot restrict what a provider reads.
+- Every JSON output line carries `event`, `received_ms`, `gap`, `filtered` and, when requested, `capture`. The capture records start and finish times. Only a successful `captured` result contains a target. Check `missing`, `provider_mismatch`, `failed` and `stale` explicitly. Missing or future timestamps fail a freshness check. Filtering runs locally and cannot restrict what a provider reads.
 - Gaps, unsuccessful captures, malformed input and producer failures produce a nonzero exit. Earlier complete lines remain usable. DDB accepts up to 64 KiB per newline-terminated frame, 512 bytes per identifier and 16,384 distinct keys. Pipe backpressure bounds the queue while DDB reads a snapshot. The default deadline is ten seconds per accepted event and per snapshot. Change it with `--timeout-ms`.
 - On interruption or when the limit is reached DDB cancels the producer process group. Providers must handle disconnection and keep helpers in that group. The first version has no durable cursor or control channel.
+
+## Follow an execution
+
+```sh
+ddb follow --from events.ndjson --list
+ddb follow --from events.ndjson --context check-7 --json
+ddb follow --from events.ndjson --context handler-3 --reverse
+ddb follow --from events.ndjson --trace checkout-2
+ddb follow --from events.ndjson --at SERVER SESSION THREAD STOP
+ddb follow --provider ./worker-events --context check-7
+```
+
+The example above emits `check-7`. Substitute recorded identifiers for the other queries. A finite provider is read through EOF. Prefer an unfiltered journal from one provider epoch for repeated inspection. Only the original event contributes to the graph. Keep later captures in the journal for separate analysis.
+
+Each result preserves the matched `roots`, distinct `contexts` with their ordered events and directed `links` with source sequence numbers. A trace can yield several roots. A stop query matches all four identifiers exactly and returns every matching context. The result describes recorded history, including later movements of those contexts. It grants no live execution authority.
+
+An observed link with a recorded endpoint is `resolved`. Missing handlers, inferred links and expired evidence are visible but never followed. Use `--reverse` to find callers. `--depth` limits breadth-first traversal to 0–32 hops (default 8). Cycles do not revisit contexts. A depth cutoff sets `truncated`. Sequence jumps and filtered journals set `incomplete`. Mixed epochs, duplicate keys and non-increasing sequences fail. A query accepts up to 4,096 events and 8 MiB of event data. Journals are capped at 64 MiB and 5 MiB per line.
+
+### Interpreting wait cycles
+
+A lock provider can publish a synchronized checkpoint. Give all records the same `occurred_ms`, one context per task and lock, and explicit edge expiry. Record a task's `waits_for` edge to the lock and that lock's `owned_by` edge to the owner. Publish a fresh record without the edge when the wait or ownership ends.
+
+`wait_cycles` includes only alternating cycles from the latest record for each participant at a common checkpoint with a single observed, unexpired dependency each. Incomplete or truncated traversals suppress diagnosis. A positive result describes a wait at that checkpoint. Timeouts and cancellation may still break it. An empty result does not prove progress.

@@ -53,6 +53,7 @@ impl Cursor {
             event,
             received_ms: now_ms(),
             gap: std::mem::take(&mut self.gap),
+            filtered: false,
             capture: None,
         }))
     }

@@ -60,6 +60,13 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Follow(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "follow does not take a configuration path"
+            );
+            observe::events::follow::run(options).await
+        }
         Some(Command::Events(options)) => {
             anyhow::ensure!(
                 args.config.is_none(),

@@ -40,6 +40,8 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Follow an execution context through recorded or live relationships.
+    Follow(crate::observe::events::follow::Options),
     /// Stream attributed execution events and capture matching target state.
     Events(crate::observe::events::Options),
     /// Collect and compare observations from external providers.

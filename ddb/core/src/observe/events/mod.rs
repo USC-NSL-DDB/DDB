@@ -1,6 +1,9 @@
 //! Read-only event rules. A capture is a later observation of the same instance.
+pub(crate) mod follow;
+mod graph;
 mod model;
 mod stream;
+mod waits;
 
 use anyhow::{ensure, Result};
 use clap::Args;
@@ -51,6 +54,7 @@ struct Record {
     event: Event,
     received_ms: u128,
     gap: u64,
+    filtered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<Capture>,
 }
@@ -168,6 +172,8 @@ async fn consume(options: Options) -> Result<()> {
             continue;
         }
         record.gap = std::mem::take(&mut gap);
+        record.filtered =
+            options.on.is_some() || options.context.is_some() || options.target.is_some();
         if let Some(path) = &options.capture {
             let capture = record
                 .event
