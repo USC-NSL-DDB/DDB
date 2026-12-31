@@ -1,4 +1,5 @@
 //! Read-only, one-shot external providers. No debugger control is delegated.
+pub(crate) mod panel;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
