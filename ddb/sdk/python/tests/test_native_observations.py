@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from ddb_api import DdbClient, ProtocolError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from native_observations import observe
+from native_observations import Unavailable, events, observe
 
 sys.path.pop(0)
 
@@ -102,3 +102,47 @@ class NativeObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             observe(self.client, {})
         self.client.get_snapshot.assert_not_called()
+
+    def bind(self, value, *, final=None):
+        self.client.call.side_effect = [
+            self.frame, self.check, self.admission, self.check,
+            self.admission, final or self.check,
+        ]
+        self.client.wait_operation.side_effect = [
+            {"state": "OPERATION_STATE_COMPLETED", "result": {"evaluation": {"value": v}}}
+            for v in ("23", value)
+        ]
+        return list(events(self.client, self.watch, "attempt_id"))
+
+    def test_event_uses_exact_stop_and_application_context(self) -> None:
+        event, = self.bind('0x123 <attempt> "attempt-9"')
+        self.assertEqual(event["target"], "server-a/s1")
+        self.assertEqual(event["context"], "attempt-9")
+        self.assertEqual(event["values"], {"queue": "23"})
+        self.assertEqual(event["binding"], {
+            "server": "server-a", "session": "s1", "thread": "t1", "stop": "stop@7",
+        })
+        self.assertEqual(self.client.call.call_args_list[-2].args[1]["expression"], "attempt_id")
+        self.state["revision"] = "8"
+        newer, = self.bind(9)
+        self.assertEqual(newer["context"], "9")
+        self.assertEqual(newer["binding"]["stop"], "stop@8")
+        self.assertNotEqual(newer["epoch"], event["epoch"])
+        self.client.execute.assert_not_called()
+
+    def test_stale_or_incomplete_bindings_are_never_published(self) -> None:
+        changed = {**self.check, "executionState": {**self.state, "revision": "8"}}
+        with self.assertRaises(Unavailable):
+            self.bind("call-1", final=changed)
+        self.snapshot["sessions"].append({"sessionId": "s2", "status": "SESSION_STATUS_RUNNING"})
+        with self.assertRaises(Unavailable):
+            self.bind("call-1")
+
+    def test_invalid_contexts(self) -> None:
+        with self.assertRaises(ValueError):
+            list(events(self.client, self.watch, " "))
+        self.client.get_snapshot.assert_not_called()
+        for value in (None, True, 1.5, {}, "", "bad\nname", "é" * 257, "[11]",
+                      "0x123", '0x123 "prefix"...', "<optimized out>"):
+            with self.subTest(value=value), self.assertRaises(Unavailable):
+                self.bind(value)

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Expose stopped native sessions to ddb observe using the public v2 API."""
+"""Sample stopped native frames for ddb observe and ddb events."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+import uuid
+from collections.abc import Iterator
 from typing import Any
 
 from ddb_api import DdbClient, DdbClientError
+
+
+PROVIDER = "org.ddb.native"
 
 
 class Unavailable(Exception):
@@ -34,6 +40,7 @@ def inspect_session(
     snapshot: dict[str, Any],
     session: dict[str, Any],
     watches: dict[str, str],
+    context_watch: str | None = None,
 ) -> dict[str, Any]:
     server = snapshot["serverInstanceId"]
     session_id = session["sessionId"]
@@ -85,9 +92,7 @@ def inspect_session(
         if not frame_id:
             raise Unavailable("missing stopped frame identity")
 
-        values = {}
-        check_stop(client, server, state)
-        for name, expression in watches.items():
+        def evaluate(expression: str) -> Any:
             admission = client.call(
                 "DebuggerControlService.Evaluate",
                 {
@@ -102,7 +107,12 @@ def inspect_session(
             check_stop(client, server, state)
             if operation.get("state") != "OPERATION_STATE_COMPLETED":
                 raise Unavailable("watch evaluation failed")
-            values[name] = operation["result"]["evaluation"]["value"]
+            return operation["result"]["evaluation"]["value"]
+
+        check_stop(client, server, state)
+        values = {name: evaluate(expr) for name, expr in watches.items()}
+        if context_watch is not None:
+            target["context"] = context_id(evaluate(context_watch))
         target["values"] = values
     except Unavailable as error:
         target["error"] = str(error)
@@ -111,7 +121,30 @@ def inspect_session(
     return target
 
 
-def observe(client: DdbClient, watches: dict[str, str]) -> dict[str, Any]:
+def context_id(value: Any) -> str:
+    # GDB may prefix a quoted string with a pointer and symbol. Keep only
+    # the content. Array summaries, bare pointers and truncated strings
+    # would conflate unrelated calls.
+    if type(value) is int:
+        value = str(value)
+    if not isinstance(value, str):
+        raise Unavailable("invalid context identifier")
+    text = re.fullmatch(r'(?:0x[0-9a-fA-F]+(?: <[^>]+>)? )?(".*")', value)
+    if text:
+        try:
+            value = json.loads(text[1])
+        except ValueError:
+            raise Unavailable("invalid string context") from None
+    elif not re.fullmatch(r"[\w./:@-]+", value) or value.startswith("0x"):
+        raise Unavailable("expected a scalar context")
+    if not value.strip() or not value.isprintable() or len(value.encode()) > 512:
+        raise Unavailable("invalid context identifier")
+    return value
+
+
+def sample(
+    client: DdbClient, watches: dict[str, str], context_watch: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
     if not isinstance(watches, dict) or not watches or not all(
         isinstance(key, str) and key.strip() and isinstance(value, str) and value.strip()
         for key, value in watches.items()
@@ -120,23 +153,52 @@ def observe(client: DdbClient, watches: dict[str, str]) -> dict[str, Any]:
     snapshot = client.get_snapshot(
         {"sections": ["SNAPSHOT_SECTION_TOPOLOGY", "SNAPSHOT_SECTION_EXECUTION"]}
     )["snapshot"]
-    return {
-        "provider": "org.ddb.native",
-        "version": 1,
-        "targets": [
-            inspect_session(client, snapshot, session, watches)
-            for session in snapshot.get("sessions", [])
-        ],
-    }
+    return snapshot["serverInstanceId"], [
+        inspect_session(client, snapshot, session, watches, context_watch)
+        for session in snapshot.get("sessions", [])
+    ]
+
+
+def observe(client: DdbClient, watches: dict[str, str]) -> dict[str, Any]:
+    _, targets = sample(client, watches)
+    return {"provider": PROVIDER, "version": 1, "targets": targets}
+
+
+def events(
+    client: DdbClient, watches: dict[str, str], context_watch: str,
+) -> Iterator[dict[str, Any]]:
+    if not isinstance(context_watch, str) or not context_watch.strip():
+        raise ValueError("DDB_CONTEXT_WATCH must be a debugger expression")
+    server, targets = sample(client, watches, context_watch)
+    if not targets or any("error" in target for target in targets):
+        raise Unavailable("could not bind every stopped frame")
+    epoch = uuid.uuid4().hex
+    for seq, target in enumerate(targets, 1):
+        attrs = target["attributes"]
+        yield {
+            "version": 1, "provider": PROVIDER, "epoch": epoch, "seq": seq,
+            "kind": "native.watch", "target": target["id"],
+            "context": target["context"], "values": target["values"],
+            "binding": {
+                "server": server, "session": attrs["session"], "thread": attrs["thread"],
+                "stop": f"{attrs['execution']}@{attrs['revision']}",
+            },
+        }
 
 
 if __name__ == "__main__":
     try:
-        if json.loads(sys.stdin.buffer.readline(4096)) != {"version": 1, "operation": "snapshot"}:
-            sys.exit("expected an observe v1 snapshot request")
+        request = json.loads(sys.stdin.buffer.readline(4096))
+        watches = json.loads(os.environ["DDB_WATCH"])
         with DdbClient(
             os.environ["DDB_ENDPOINT"], bearer_token=os.environ.get("DDB_API_TOKEN")
         ) as client:
-            print(json.dumps(observe(client, json.loads(os.environ["DDB_WATCH"]))))
-    except (DdbClientError, KeyError, TypeError, ValueError):
-        sys.exit("check DDB_ENDPOINT, DDB_API_TOKEN, DDB_WATCH and API v2 access")
+            if request == {"version": 1, "operation": "snapshot"}:
+                print(json.dumps(observe(client, watches)))
+            elif request == {"version": 1, "operation": "events"}:
+                for event in events(client, watches, os.environ["DDB_CONTEXT_WATCH"]):
+                    print(json.dumps(event))
+            else:
+                sys.exit("expected a v1 snapshot or events request")
+    except (DdbClientError, KeyError, TypeError, ValueError, Unavailable):
+        sys.exit("check DDB endpoint, token, watches and stopped sessions")
