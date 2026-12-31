@@ -1,6 +1,10 @@
 //! Publish a bounded view of a trusted provider through API v2. Provider
 //! execution stays outside state() and never holds the runtime model.
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use anyhow::{ensure, Result};
 use ddb_api_extension::{ExtensionProvider, ExtensionSchema, ProviderError};
@@ -14,9 +18,7 @@ use tokio::sync::watch;
 
 use crate::state::RuntimeModel;
 
-const ID: &str = "ddb.observations";
-const URI: &str = "urn:ddb:observations:table:v1";
-const SCHEMA: &str = r#"{
+const OBSERVATION_SCHEMA: &str = r#"{
     "type":"object","required":["presentations"],
     "properties":{"presentations":{"type":"object","required":["observations"],
         "properties":{"observations":{"type":"object","required":["rows"],
@@ -24,8 +26,77 @@ const SCHEMA: &str = r#"{
                 "items":{"type":"array","minItems":3,"maxItems":3,"items":{"type":"string"}}}}}}}}
 }"#;
 
+const OBSERVATIONS: Table = Table {
+    id: "ddb.observations",
+    title: "External observations",
+    description: "Latest provider values by instance",
+    presentation: "observations",
+    presentation_title: "Observations",
+    columns: &["Target", "Field", "Value"],
+    uri: "urn:ddb:observations:table:v1",
+    schema: OBSERVATION_SCHEMA,
+};
+
 #[derive(Debug)]
-struct Panel(watch::Receiver<String>);
+pub(super) struct Table {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub presentation: &'static str,
+    pub presentation_title: &'static str,
+    pub columns: &'static [&'static str],
+    pub uri: &'static str,
+    pub schema: &'static str,
+}
+
+#[derive(Debug)]
+struct Panel {
+    table: &'static Table,
+    document: watch::Receiver<String>,
+}
+
+pub(super) struct Publisher {
+    model: Weak<RuntimeModel>,
+    sender: watch::Sender<String>,
+}
+
+impl Publisher {
+    pub(super) fn publish(&self, data: String) {
+        if *self.sender.borrow() == data {
+            return;
+        }
+        if self.sender.send(data).is_ok() {
+            if let Some(model) = self.model.upgrade() {
+                model.extension_state_changed();
+            }
+        }
+    }
+
+    pub(super) async fn closed(&self) {
+        self.sender.closed().await;
+    }
+}
+
+pub(super) fn channel(
+    table: &'static Table,
+    path: &Path,
+    model: &Arc<RuntimeModel>,
+    initial: String,
+) -> Result<(Arc<dyn ExtensionProvider>, Publisher)> {
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "{} requires an absolute path to a trusted executable",
+        table.id
+    );
+    let (sender, document) = watch::channel(initial);
+    Ok((
+        Arc::new(Panel { table, document }),
+        Publisher {
+            model: Arc::downgrade(model),
+            sender,
+        },
+    ))
+}
 
 fn document(rows: Vec<[String; 3]>) -> String {
     json!({"presentations":{"observations":{"rows":rows}}}).to_string()
@@ -72,39 +143,39 @@ fn table_rows(response: super::Response) -> Option<Vec<[String; 3]>> {
 }
 
 pub(crate) fn start(path: &Path, model: &Arc<RuntimeModel>) -> Result<Arc<dyn ExtensionProvider>> {
-    ensure!(
-        path.is_absolute() && path.is_file(),
-        "Conf.observation_provider must be an absolute path to a trusted executable"
-    );
+    let (panel, publisher) = channel(
+        &OBSERVATIONS,
+        path,
+        model,
+        status("Collecting observations"),
+    )?;
     let path = path.to_owned();
-    let (sender, receiver) = watch::channel(status("Collecting observations"));
-    let model = Arc::downgrade(model);
     tokio::spawn(async move {
-        loop {
-            let next = tokio::select! {
-                _ = sender.closed() => return,
-                result = super::collect(&path, Duration::from_secs(10)) => match result {
+        let sample = async {
+            loop {
+                let next = match super::collect(&path, Duration::from_secs(10)).await {
                     Ok(response) => render(response),
                     Err(_) => status("Provider failed. Check locally with ddb observe."),
-                },
-            };
-            if *sender.borrow() != next {
-                if sender.send(next).is_err() {
-                    return;
-                }
-                let Some(model) = model.upgrade() else { return };
-                model.extension_state_changed();
+                };
+                publisher.publish(next);
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        tokio::select! {
+            _ = publisher.closed() => {},
+            _ = sample => {},
         }
     });
-    Ok(Arc::new(Panel(receiver)))
+    Ok(panel)
 }
 
 impl ExtensionProvider for Panel {
     fn descriptor(&self) -> ExtensionDescriptor {
-        let columns = ["Target", "Field", "Value"]
-            .into_iter()
+        let columns = self
+            .table
+            .columns
+            .iter()
+            .copied()
             .map(|name| ExtensionColumnDescriptor {
                 id: name.to_ascii_lowercase(),
                 title: name.into(),
@@ -112,17 +183,17 @@ impl ExtensionProvider for Panel {
             })
             .collect();
         ExtensionDescriptor {
-            extension_id: ID.into(),
+            extension_id: self.table.id.into(),
             owner: "DDB".into(),
             version: "1".into(),
-            title: "External observations".into(),
-            description: "Latest provider values by instance".into(),
-            schema_uri: URI.into(),
-            schema_hash: format!("{:x}", Sha256::digest(SCHEMA)),
+            title: self.table.title.into(),
+            description: self.table.description.into(),
+            schema_uri: self.table.uri.into(),
+            schema_hash: format!("{:x}", Sha256::digest(self.table.schema)),
             required_scopes: vec![PermissionScope::Read as i32],
             presentations: vec![ExtensionPresentationDescriptor {
-                id: "observations".into(),
-                title: "Observations".into(),
+                id: self.table.presentation.into(),
+                title: self.table.presentation_title.into(),
                 kind: ExtensionPresentationKind::Table as i32,
                 columns,
                 ..Default::default()
@@ -134,20 +205,20 @@ impl ExtensionProvider for Panel {
 
     fn schemas(&self) -> Vec<ExtensionSchema> {
         vec![ExtensionSchema {
-            uri: URI.into(),
+            uri: self.table.uri.into(),
             media_type: "application/schema+json".into(),
-            content: SCHEMA.as_bytes().to_vec(),
+            content: self.table.schema.as_bytes().to_vec(),
         }]
     }
 
     fn state(&self) -> Result<Vec<ExtensionPayload>, ProviderError> {
         Ok(vec![ExtensionPayload {
-            extension_id: ID.into(),
+            extension_id: self.table.id.into(),
             schema_version: "1".into(),
-            schema_uri: URI.into(),
+            schema_uri: self.table.uri.into(),
             media_type: "application/json".into(),
             payload: Some(extension_payload::Payload::PayloadJson(
-                self.0.borrow().clone(),
+                self.document.borrow().clone(),
             )),
         }])
     }

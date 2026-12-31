@@ -1,6 +1,7 @@
 //! Read-only event rules. A capture is a later observation of the same instance.
 pub(crate) mod follow;
 mod graph;
+pub(crate) mod live;
 mod model;
 mod stream;
 mod waits;

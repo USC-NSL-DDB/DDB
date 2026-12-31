@@ -18,12 +18,15 @@ use super::{
 };
 
 #[derive(Args, Clone, Debug)]
-#[command(group(ArgGroup::new("source").required(true).args(["from","provider"])))]
+#[command(group(ArgGroup::new("source").required(true).args(["from","provider","endpoint"])))]
 #[command(group(ArgGroup::new("root").required(true).args(["context","trace","at","list"])))]
 pub(crate) struct Options {
     /// NDJSON journal written by ddb events --json.
     #[arg(long)]
     from: Option<PathBuf>,
+    /// Query the backend's current execution window with DDB_API_TOKEN.
+    #[arg(long)]
+    endpoint: Option<String>,
     /// Read a finite event provider through EOF.
     #[arg(long)]
     provider: Option<PathBuf>,
@@ -68,7 +71,13 @@ async fn replay(path: &Path) -> Result<History> {
         file.metadata().await?.is_file(),
         "expected a regular event journal"
     );
-    let mut reader = BufReader::new(file);
+    read_records(BufReader::new(file), false).await
+}
+
+async fn read_records(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    incomplete: bool,
+) -> Result<History> {
     let mut history = History::default();
     let mut buf = vec![];
     const MAX_LINE: u64 = 5 * 1024 * 1024;
@@ -89,7 +98,7 @@ async fn replay(path: &Path) -> Result<History> {
         );
         ensure!(buf.ends_with(b"\n"), "truncated event journal");
         let row: Archived = serde_json::from_slice(&buf).context("invalid journal record")?;
-        history.add(row.event, row.gap != 0 || row.filtered)?;
+        history.add(row.event, incomplete || row.gap != 0 || row.filtered)?;
     }
     Ok(history)
 }
@@ -101,6 +110,10 @@ pub(crate) async fn run(options: Options) -> Result<()> {
 async fn inspect(options: Options) -> Result<()> {
     let history = if let Some(path) = &options.from {
         replay(path).await?
+    } else if let Some(endpoint) = &options.endpoint {
+        let window =
+            super::live::fetch(endpoint, Duration::from_millis(options.timeout_ms.into())).await?;
+        read_records(window.journal.as_bytes(), window.incomplete()).await?
     } else {
         let mut source = Stream::open(
             options

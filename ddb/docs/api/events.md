@@ -68,3 +68,22 @@ An observed link with a recorded endpoint is `resolved`. Missing handlers, infer
 A lock provider can publish a synchronized checkpoint. Give all records the same `occurred_ms`, one context per task and lock, and explicit edge expiry. Record a task's `waits_for` edge to the lock and that lock's `owned_by` edge to the owner. Publish a fresh record without the edge when the wait or ownership ends.
 
 `wait_cycles` includes only alternating cycles from the latest record for each participant at a common checkpoint with a single observed, unexpired dependency each. Incomplete or truncated traversals suppress diagnosis. A positive result describes a wait at that checkpoint. Timeouts and cancellation may still break it. An empty result does not prove progress.
+
+## Query a running backend
+
+Set `Conf.event_provider` to the absolute path of a trusted producer. The backend starts it once, independently of session discovery and `Conf.observation_provider`. Use the example above to try the panel from the repository root.
+
+```sh
+ddb tui ddb/examples/managed/mock.yaml --ddb-set "Conf.event_provider=$PWD/worker-events"
+```
+
+Press `0` for Extensions and select **Execution events**. For an existing `ddb serve` project with the same setting, use a READ token in `DDB_API_TOKEN` and the backend's own endpoint.
+
+```sh
+ddb follow --endpoint http://127.0.0.1:5000 --list
+ddb follow --endpoint http://127.0.0.1:5000 --context check-7 --json
+```
+
+The CLI reads `ListExtensionStates` with extension ID `ddb.executions`. Its JSON payload includes the recent NDJSON `journal`, `status` (waiting, live, ended or failed), counts of `evicted` records and missing sequence numbers (`gaps`), and a table presentation. Every authorized reader can see the event values. Avoid publishing credentials or request bodies.
+
+The backend retains the last 64 events within 128 KiB, publishes updates at most ten times per second while streaming and marks final state at EOF or failure. A failed provider, evictions or gaps mark the query incomplete. The idle timeout is five minutes. Restart the backend to start a new producer. Use `ddb events --json` for a longer recording. Reading this window never reruns the provider or executes a debugger command.

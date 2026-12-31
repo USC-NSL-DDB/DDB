@@ -319,6 +319,8 @@ fn default_api_output_event_bytes() -> usize {
 pub struct Conf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_provider: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_provider: Option<std::path::PathBuf>,
     #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
@@ -388,6 +390,7 @@ impl Default for Conf {
     fn default() -> Self {
         Self {
             observation_provider: None,
+            event_provider: None,
             sudo: false,
             on_exit: OnExit::default(),
             auto_shutdown: true,

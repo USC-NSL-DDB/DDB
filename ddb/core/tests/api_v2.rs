@@ -34,6 +34,80 @@ fn rpc(service: &str, method: &str) -> String {
 }
 
 #[test]
+fn execution_window_serves_live_and_partial_history_to_readers() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("source");
+    fs::write(&executable,r#"#!/bin/sh
+set -eu
+read -r request
+test "$request" = '{"version":1,"operation":"events"}'
+echo '{"version":1,"provider":"demo.app","epoch":"live","seq":1,"kind":"send","target":"a","context":"call","links":[{"kind":"calls","to":"handler","evidence":"observed"}]}'
+printf '%s' '{"version":1,"provider":"demo.app","epoch":"live","seq":2'
+while ! test -f "$0.ready"; do sleep 0.05; done
+echo ',"kind":"receive","target":"b","context":"handler"}'
+exit 1
+"#).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ddb = DdbProcess::spawn_with_v2_conf(
+        &[mock_session()],
+        &format!("  event_provider: {}", executable.display()),
+    );
+    ddb.wait_for_sessions_len(1);
+    let wait_for = |status: &str| {
+        let start = Instant::now();
+        loop {
+            let (code, resp) = ddb.api_post_json_with_bearer(
+                &rpc("DebuggerService", "ListExtensionStates"),
+                &json!({"extensionId":"ddb.executions"}),
+                V2_TEST_READ_TOKEN,
+            );
+            assert_eq!(code, StatusCode::OK);
+            if let Some(text) = resp["extensionStates"][0]["payloads"][0]["payloadJson"].as_str() {
+                let data: Value = serde_json::from_str(text).unwrap();
+                if data["status"] == status {
+                    return data["presentations"]["executions"]["rows"].clone();
+                }
+            }
+            assert!(start.elapsed() < WAIT_TIMEOUT, "{resp}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let query = |token: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ddb"))
+            .args([
+                "follow",
+                "--endpoint",
+                &ddb.api_endpoint(),
+                "--context",
+                "call",
+                "--json",
+            ])
+            .env("DDB_API_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    let rows = wait_for("live");
+    assert_eq!(rows[1], json!(["1", "send", "call", "a"]));
+    assert!(!query("invalid").status.success());
+    let output = query(V2_TEST_READ_TOKEN);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(before["links"][0]["status"], "missing");
+    fs::write(dir.path().join("source.ready"), "").unwrap();
+    let rows = wait_for("failed");
+    assert_eq!(rows[1], json!(["2", "receive", "handler", "b"]));
+    let output = query(V2_TEST_READ_TOKEN);
+    let after: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(after["links"][0]["status"], "resolved");
+    assert_eq!(after["incomplete"], true);
+}
+
+#[test]
 fn observation_panel_refreshes_and_replaces_stale_data_on_failure() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let dir = tempfile::tempdir().unwrap();

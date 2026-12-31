@@ -41,6 +41,9 @@ impl ApiQueries {
         if let Some(path) = &config.conf.observation_provider {
             providers.push(crate::observe::panel::start(path, &model)?);
         }
+        if let Some(path) = &config.conf.event_provider {
+            providers.push(crate::observe::events::live::start(path, &model)?);
+        }
         let extensions = Arc::new(ExtensionRegistry::new(providers, 1024 * 1024)?);
         Ok(Arc::new(Self {
             model,
