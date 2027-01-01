@@ -39,7 +39,7 @@ impl ApiQueries {
     ) -> Result<Arc<Self>> {
         let mut providers = plugin.api_extensions(config.as_ref(), Arc::clone(&model));
         if let Some(path) = &config.conf.observation_provider {
-            providers.push(crate::observe::panel::start(path, &model)?);
+            providers.push(crate::observe::publication::start(path, &model)?);
         }
         let extensions = Arc::new(ExtensionRegistry::new(providers, 1024 * 1024)?);
         Ok(Arc::new(Self {
