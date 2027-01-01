@@ -247,6 +247,29 @@ class ProcessMonitorTest(unittest.TestCase):
             for call in self.emitter.event.call_args_list
         ), 1)
 
+    def test_resume_preserves_known_threads_until_the_next_stop(self):
+        del self.monitor._sync_threads  # Use the real thread reconciliation logic.
+        self.thread.IsValid.return_value = True
+        self.thread.GetIndexID.side_effect = [1, 2, 2]
+        self.process.GetNumThreads.side_effect = [1, 0, 1, 1]
+        for state in (5, 6, 7):  # Entry, running (empty), stepping (only a new thread).
+            self.process.GetState.return_value = state
+            self.monitor.snapshot(self.process)
+        self.assertEqual(self.monitor._threads, {1, 2})
+        self.assertEqual(
+            [event.args[0] for event in self.emitter.event.call_args_list],
+            ["thread-created", "stopped", "running", "thread-created", "running"],
+        )
+
+        self.emitter.reset_mock()
+        self.process.GetState.return_value = 5
+        self.process.GetStopID.return_value = 2
+        self.monitor.snapshot(self.process)
+        self.assertEqual(self.monitor._threads, {2})
+        self.assertEqual(self.emitter.event.call_args_list[0], unittest.mock.call(
+            "thread-exited", {"id": "1", "group-id": bridge_module.GROUP_ID}
+        ))
+
 
 class BreakpointOptionsTest(unittest.TestCase):
     def setUp(self):

@@ -21,6 +21,45 @@ fn observe() -> Command {
 }
 
 #[test]
+fn rejects_oversized_names_before_projecting_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = format!(
+        r#"echo '{{"version":1,"provider":"test.{}","targets":[]}}'"#,
+        "x".repeat(251)
+    );
+    let output = observe()
+        .arg(provider(&dir, "oversize", &source))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let capture: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(capture["errors"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn interruption_stops_provider_helpers() {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::{thread::sleep, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let path = provider(&dir, "slow", "(sleep 1; touch leaked) &\ntouch ready\nwait");
+    let mut child = observe().current_dir(dir.path()).arg(path).spawn().unwrap();
+    for _ in 0..100 {
+        if dir.path().join("ready").exists() {
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    assert!(dir.path().join("ready").exists());
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    assert!(!child.wait().unwrap().success());
+    sleep(Duration::from_millis(1100));
+    assert!(!dir.path().join("leaked").exists());
+}
+
+#[test]
 fn compares_only_selected_instances_and_distinguishes_absent_from_null() {
     let dir = tempfile::tempdir().unwrap();
     let path = provider(

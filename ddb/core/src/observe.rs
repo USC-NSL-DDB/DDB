@@ -109,7 +109,8 @@ fn decode(bytes: &[u8]) -> Result<Response> {
     let mut response: Response = serde_json::from_slice(bytes).context("invalid snapshot")?;
     ensure!(response.version == 1, "unsupported provider version");
     ensure!(
-        response.provider.split('.').count() >= 2
+        response.provider.len() <= 255
+            && response.provider.contains('.')
             && response.provider.split('.').all(|part| !part.is_empty()
                 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
         "expected a dotted provider name"
@@ -133,16 +134,31 @@ fn decode(bytes: &[u8]) -> Result<Response> {
     Ok(response)
 }
 
+// Killing just the immediate process leaves pipe-holding helpers running
+// when a caller cancels a sample. A waited child has no id, so a reused
+// process group is never signalled.
+struct ProviderProcess(tokio::process::Child);
+
+impl Drop for ProviderProcess {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.id() {
+            let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
+        }
+    }
+}
+
 async fn collect(path: &Path, deadline: Duration) -> Result<Response> {
-    let mut child = Command::new(path)
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("cannot start provider")?;
-    let group = Pid::from_raw(child.id().context("missing provider pid")? as i32);
+    let mut process = ProviderProcess(
+        Command::new(path)
+            .process_group(0)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("cannot start provider")?,
+    );
+    let child = &mut process.0;
     let exchange = async {
         let mut input = child.stdin.take().context("missing provider input")?;
         input.write_all(REQUEST).await?;
@@ -162,13 +178,9 @@ async fn collect(path: &Path, deadline: Duration) -> Result<Response> {
         ensure!(status.success(), "provider exited with {status}");
         decode(&bytes)
     };
-    let result = timeout(deadline, exchange).await;
-    if !matches!(result, Ok(Ok(_))) && child.id().is_some() {
-        // A provider may itself be waiting on a helper holding stdout open.
-        let _ = killpg(group, Signal::SIGKILL);
-        let _ = child.wait().await;
-    }
-    result.context("provider deadline exceeded")?
+    timeout(deadline, exchange)
+        .await
+        .context("provider deadline exceeded")?
 }
 
 impl Capture {
@@ -191,13 +203,16 @@ impl Capture {
         } else {
             "best-effort"
         };
-        let fields: BTreeSet<_> = self.targets.iter().flat_map(|t| t.values.keys()).collect();
-        for field in fields {
-            if self
-                .targets
-                .iter()
-                .any(|t| t.values.get(field) != first.values.get(field))
-            {
+        let mut fields = BTreeMap::new();
+        for target in &self.targets {
+            for (field, value) in &target.values {
+                let (original, count, different) = fields.entry(field).or_insert((value, 0, false));
+                *count += 1;
+                *different |= *original != value;
+            }
+        }
+        for (field, (_, count, different)) in fields {
+            if different || count != self.targets.len() {
                 self.differing_fields.push(field.clone());
             }
         }
@@ -222,7 +237,7 @@ impl Capture {
                 println!("  coordinate = {c:?}");
             }
             for (field, value) in &t.values {
-                let marker = if self.differing_fields.contains(field) {
+                let marker = if self.differing_fields.binary_search(field).is_ok() {
                     '*'
                 } else {
                     ' '
@@ -243,6 +258,17 @@ impl Capture {
 }
 
 pub async fn run(options: Options) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = interrupt.recv() => bail!("observation interrupted"),
+        _ = terminate.recv() => bail!("observation terminated"),
+        result = sample(options) => result,
+    }
+}
+
+async fn sample(options: Options) -> Result<()> {
     ensure!(
         options.providers.len() <= 16,
         "at most 16 providers per sample"
