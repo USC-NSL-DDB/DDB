@@ -148,6 +148,7 @@ impl ExecutionService {
             .iter()
             .all(|reply| reply.get_message() != "error")
         {
+            transaction.wait_for_all_threads_stopped().await?;
             self.restore_custom_context(session_id, &transaction, None)
                 .await?;
             response = self

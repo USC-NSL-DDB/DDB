@@ -23,7 +23,7 @@ command -v jq >/dev/null || {
   exit 2
 }
 "${asyncapi_root}/tools/ensure-api-docs-tools.sh"
-asyncapi_cli="${asyncapi_root}/docs-site/node_modules/.bin/asyncapi"
+asyncapi_cli="${asyncapi_root}/docs-site/asyncapi-runtime/node_modules/.bin/asyncapi"
 
 asyncapi_tmp="$(mktemp -d)"
 trap 'rm -rf "${asyncapi_tmp}"' EXIT
