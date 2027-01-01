@@ -135,8 +135,11 @@ fn write_context_file(
                 .map(|value| format!("{register}={value}\n"))
         })
         .collect::<String>();
-    std::fs::write(ctx_dir.join(format!("ctx-{role_index}.txt")), payload)
-        .expect("context file should be written");
+    // A child reads the file as soon as its final path exists.
+    let pending = ctx_dir.join(format!("ctx-{role_index}.tmp"));
+    std::fs::write(&pending, payload).expect("context file should be written");
+    std::fs::rename(pending, ctx_dir.join(format!("ctx-{role_index}.txt")))
+        .expect("context file should be published");
 }
 
 fn assert_public_caller_memory(ddb: &DdbProcess, depth: usize) -> String {
@@ -288,11 +291,13 @@ fn assert_distributed_backtrace(debugger: DebuggerUnderTest, depth: usize) {
     let mut ddb = spawn_real_dbt(debugger, depth, binary_path, ctx_dir.path());
 
     let sessions = ddb.wait_for_sessions_len(depth);
-    ddb.wait_for_stdout_count("thread-created", depth);
     let mut caller_pcs = Vec::new();
     for role_index in 1..=depth {
         let sid = session_id_by_tag(&sessions, &session_tag(role_index));
         let sid_needle = format!("session-id=\"{sid}\"");
+        // LLDB may first expose a thread at its stop. Each child needs its
+        // parent's context file before it can reach that stop.
+        ddb.wait_for_stdout_line_with_all(&["thread-created", sid_needle.as_str()]);
         ddb.wait_for_stdout_line_with_all(&["*stopped", sid_needle.as_str()]);
         ddb.wait_for_session_stopped(sid);
         let context = capture_session_context(&ddb, sid);

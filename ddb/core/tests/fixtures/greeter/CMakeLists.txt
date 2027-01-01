@@ -19,6 +19,10 @@ set(gRPC_SSL_PROVIDER package CACHE STRING "" FORCE)
 set(gRPC_CARES_PROVIDER package CACHE STRING "" FORCE)
 set(gRPC_ZLIB_PROVIDER package CACHE STRING "" FORCE)
 add_subdirectory("${DDB_ROOT}/fwks/grpc" "${CMAKE_CURRENT_BINARY_DIR}/grpc" EXCLUDE_FROM_ALL)
+# Pinned Abseil 20240116.0 uses uintptr_t in container_memory.h without
+# including <stdint.h>. libstdc++ 15 no longer includes it transitively.
+target_compile_options(absl_container_memory INTERFACE
+  "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:SHELL:-include stdint.h>")
 find_library(PAHO_MQTT_LIBRARY NAMES paho-mqtt3c REQUIRED)
 
 set(PROTO_ROOT "${DDB_ROOT}/fwks/grpc/examples/protos")
