@@ -71,19 +71,13 @@ A lock provider can publish a synchronized checkpoint. Give all records the same
 
 ## Query a running backend
 
-Set `Conf.event_provider` to the absolute path of a trusted producer. The backend starts it once, independently of session discovery and `Conf.observation_provider`. Use the example above to try the panel from the repository root.
-
-```sh
-ddb tui ddb/examples/managed/mock.yaml --ddb-set "Conf.event_provider=$PWD/worker-events"
-```
-
-Press `0` for Extensions and select **Execution events**. For an existing `ddb serve` project with the same setting, use a READ token in `DDB_API_TOKEN` and the backend's own endpoint.
+Set `Conf.event_provider` to the absolute path of a trusted producer in your session YAML and run `ddb serve ./debug.yaml`. The backend starts it once, independently of session discovery and `Conf.observation_provider`. With a read token in `DDB_API_TOKEN`, query the backend's endpoint.
 
 ```sh
 ddb follow --endpoint http://127.0.0.1:5000 --list
 ddb follow --endpoint http://127.0.0.1:5000 --context check-7 --json
 ```
 
-The CLI reads `ListExtensionStates` with extension ID `ddb.executions`. Its JSON payload includes the recent NDJSON `journal`, `status` (waiting, live, ended or failed), counts of `evicted` records and missing sequence numbers (`gaps`), and a table presentation. Every authorized reader can see the event values. Avoid publishing credentials or request bodies.
+The CLI reads API v2 `ListExtensionStates` with extension ID `ddb.executions`. Decode `payloadJson` once to read the [execution state](../../core/src/observe/events/executions.schema.json). It contains `status` (waiting, live, ended or failed), cumulative counts of `evicted` records and missing sequence numbers (`gaps`), and an ordered `records` array. Each record contains the original `event`, `received_ms`, `gap` and `filtered`. Use the event's provider, epoch and sequence for identity. Every authorized reader can see the event values. Avoid publishing credentials or request bodies.
 
-The backend retains the last 64 events within 128 KiB, publishes updates at most ten times per second while streaming and marks final state at EOF or failure. A failed provider, evictions or gaps mark the query incomplete. The idle timeout is five minutes. Restart the backend to start a new producer. Use `ddb events --json` for a longer recording. Reading this window never reruns the provider or executes a debugger command.
+The backend retains up to 64 events within 128 KiB of encoded state, publishes updates at most ten times per second while streaming and marks final state at EOF or failure. A failed provider, evictions or gaps mark the query incomplete. Each query checks link expiry at read time. The idle timeout is five minutes. Restart the backend to start a new producer. Use `ddb events --json` for a longer recording. Reading this window never reruns the provider or executes a debugger command.
