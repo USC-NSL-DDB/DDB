@@ -14,9 +14,25 @@ pub(crate) struct ResourceMetadata {
     pub(crate) revision: u64,
 }
 
+struct CatalogEntry {
+    metadata: ResourceMetadata,
+    fingerprint: Option<[u8; 32]>,
+}
+
+impl CatalogEntry {
+    fn advance(&mut self) -> Result<(), ApplicationError> {
+        self.metadata.revision = self.metadata.revision.checked_add(1).ok_or_else(|| {
+            ApplicationError::new(
+                ddb_api_types::v2::DdbErrorCode::Internal,
+                "resource revision is exhausted",
+            )
+        })?;
+        Ok(())
+    }
+}
+
 struct CatalogState {
-    entries: HashMap<(ResourceIdKind, String), ResourceMetadata>,
-    fingerprints: HashMap<(ResourceIdKind, String), [u8; 32]>,
+    entries: HashMap<(ResourceIdKind, String), CatalogEntry>,
     key_bytes: usize,
 }
 
@@ -44,7 +60,6 @@ impl ResourceCatalog {
             max_total_key_bytes,
             state: Mutex::new(CatalogState {
                 entries: HashMap::new(),
-                fingerprints: HashMap::new(),
                 key_bytes: 0,
             }),
         }
@@ -56,31 +71,44 @@ impl ResourceCatalog {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    fn entry<'a>(
+        &self,
+        state: &'a mut CatalogState,
+        kind: ResourceIdKind,
+        internal_id: String,
+    ) -> Result<&'a mut CatalogEntry, ApplicationError> {
+        use std::collections::hash_map::Entry;
+
+        self.validate_key(&internal_id)?;
+        let count = state.entries.len();
+        match state.entries.entry((kind, internal_id)) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let bytes = state.key_bytes.saturating_add(entry.key().1.len());
+                if count >= self.max_entries || bytes > self.max_total_key_bytes {
+                    return Err(ApplicationError::resource_exhausted(
+                        "public resource metadata capacity is exhausted",
+                    ));
+                }
+                state.key_bytes = bytes;
+                Ok(entry.insert(CatalogEntry {
+                    metadata: ResourceMetadata {
+                        created_at: timestamp_now(),
+                        revision: 1,
+                    },
+                    fingerprint: None,
+                }))
+            }
+        }
+    }
+
     pub(crate) fn observe(
         &self,
         kind: ResourceIdKind,
         internal_id: impl ToString,
     ) -> Result<ResourceMetadata, ApplicationError> {
-        let internal_id = internal_id.to_string();
-        self.validate_key(&internal_id)?;
-        let mut state = self.state();
-        if let Some(metadata) = state.entries.get(&(kind, internal_id.clone())) {
-            return Ok(metadata.clone());
-        }
-        if state.entries.len() >= self.max_entries
-            || state.key_bytes.saturating_add(internal_id.len()) > self.max_total_key_bytes
-        {
-            return Err(ApplicationError::resource_exhausted(
-                "public resource metadata capacity is exhausted",
-            ));
-        }
-        let metadata = ResourceMetadata {
-            created_at: timestamp_now(),
-            revision: 1,
-        };
-        state.key_bytes += internal_id.len();
-        state.entries.insert((kind, internal_id), metadata.clone());
-        Ok(metadata)
+        let id = internal_id.to_string();
+        Ok(self.entry(&mut self.state(), kind, id)?.metadata.clone())
     }
 
     pub(crate) fn bump(
@@ -88,57 +116,31 @@ impl ResourceCatalog {
         kind: ResourceIdKind,
         internal_id: impl ToString,
     ) -> Result<ResourceMetadata, ApplicationError> {
-        let internal_id = internal_id.to_string();
-        let mut metadata = self.observe(kind, &internal_id)?;
+        let id = internal_id.to_string();
         let mut state = self.state();
-        let stored = state
-            .entries
-            .get_mut(&(kind, internal_id))
-            .expect("observe must insert resource metadata");
-        stored.revision = stored.revision.checked_add(1).ok_or_else(|| {
-            ApplicationError::new(
-                ddb_api_types::v2::DdbErrorCode::Internal,
-                "resource revision is exhausted",
-            )
-        })?;
-        metadata.revision = stored.revision;
-        Ok(metadata)
+        let entry = self.entry(&mut state, kind, id)?;
+        entry.advance()?;
+        Ok(entry.metadata.clone())
     }
 
-    /// Observes a stable resource projection and advances its public revision
-    /// exactly once when the projection fingerprint changes.
+    /// Fingerprint outside the lock. Concurrent observations of the same
+    /// transition must return the same revision, including the observer
+    /// that publishes it to clients already holding the old revision.
     pub(crate) fn observe_versioned(
         &self,
         kind: ResourceIdKind,
         internal_id: impl ToString,
         version: &[u8],
     ) -> Result<ResourceMetadata, ApplicationError> {
-        let internal_id = internal_id.to_string();
-        let mut metadata = self.observe(kind, &internal_id)?;
+        let id = internal_id.to_string();
         let fingerprint: [u8; 32] = Sha256::digest(version).into();
-        let key = (kind, internal_id);
         let mut state = self.state();
-        match state.fingerprints.get(&key) {
-            Some(previous) if previous == &fingerprint => {}
-            Some(_) => {
-                let stored = state
-                    .entries
-                    .get_mut(&key)
-                    .expect("observe must insert resource metadata");
-                stored.revision = stored.revision.checked_add(1).ok_or_else(|| {
-                    ApplicationError::new(
-                        ddb_api_types::v2::DdbErrorCode::Internal,
-                        "resource revision is exhausted",
-                    )
-                })?;
-                metadata.revision = stored.revision;
-                state.fingerprints.insert(key, fingerprint);
-            }
-            None => {
-                state.fingerprints.insert(key, fingerprint);
-            }
+        let entry = self.entry(&mut state, kind, id)?;
+        if entry.fingerprint.is_some_and(|prior| prior != fingerprint) {
+            entry.advance()?;
         }
-        Ok(metadata)
+        entry.fingerprint = Some(fingerprint);
+        Ok(entry.metadata.clone())
     }
 
     #[cfg(test)]
@@ -148,7 +150,6 @@ impl ResourceCatalog {
         if state.entries.remove(&(kind, internal_id.clone())).is_some() {
             state.key_bytes = state.key_bytes.saturating_sub(internal_id.len());
         }
-        state.fingerprints.remove(&(kind, internal_id));
     }
 
     fn validate_key(&self, key: &str) -> Result<(), ApplicationError> {
@@ -184,6 +185,40 @@ mod tests {
         assert!(catalog.observe(ResourceIdKind::Thread, "333").is_err());
         catalog.remove(ResourceIdKind::Group, "22");
         assert!(catalog.observe(ResourceIdKind::Thread, "333").is_ok());
+    }
+
+    #[test]
+    fn concurrent_projections_of_one_stop_share_the_new_revision() {
+        let catalog = ResourceCatalog::new(1, 16, 16);
+        let kind = ResourceIdKind::ExecutionState;
+        let initial = catalog
+            .observe_versioned(kind, "thread", b"running")
+            .unwrap();
+        // Publication, a snapshot and stop policies can all project the
+        // same stop concurrently. A client discards events at the previous
+        // revision. Use a large value to exercise overlapping fingerprints.
+        let stop = vec![42; 1024 * 1024];
+        let start = std::sync::Barrier::new(4);
+        let revisions = std::thread::scope(|scope| {
+            let observers = std::array::from_fn::<_, 4, _>(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    catalog
+                        .observe_versioned(kind, "thread", &stop)
+                        .unwrap()
+                        .revision
+                })
+            });
+            observers.map(|observer| observer.join().unwrap())
+        });
+        assert_eq!(revisions, [initial.revision + 1; 4]);
+        assert_eq!(
+            catalog
+                .observe_versioned(kind, "thread", b"running")
+                .unwrap()
+                .revision,
+            initial.revision + 2
+        );
     }
 
     #[test]
