@@ -87,7 +87,9 @@ impl ApplicationServices {
             command_executor.clone(),
             SourceResolutionPolicy::configured(),
         );
-        let api_queries = ApiQueries::new(
+        let installed = crate::plugin::host::load(&config.conf.plugins, &shutdown).await?;
+        let api_queries = ApiQueries::with_installed(
+            installed,
             Arc::clone(&runtime_model),
             Arc::clone(&command_router),
             Arc::clone(&source_resolver),

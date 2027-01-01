@@ -31,17 +31,18 @@ pub(crate) struct ApplicationRuntime {
     services: Arc<ApplicationServices>,
     shutdown: Arc<ShutdownCtrl>,
     status: Arc<RuntimeStatus>,
+    tasks: JoinSet<(&'static str, Result<()>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeConstructionOptions {
     pub allow_ephemeral_api_port: bool,
+    pub managed_parent: Option<nix::unistd::Pid>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct RuntimeRunOptions {
     pub interactive: bool,
-    pub managed_parent: Option<nix::unistd::Pid>,
     pub command_workers: usize,
     pub startup_reporter: Option<StartupReporter>,
     pub remove_auth_token_after_load: bool,
@@ -87,6 +88,21 @@ impl ApplicationRuntime {
         }
         let shutdown = Arc::new(ShutdownCtrl::new());
         let status = Arc::new(RuntimeStatus::new());
+        // Construction may wait on a child plugin handshake. The same
+        // supervisor covers that interval and the running service.
+        let mut tasks = JoinSet::new();
+        let signals = shutdown.wait_for_signal();
+        tasks.spawn(async move {
+            signals.await;
+            ("signal-handler", Ok(()))
+        });
+        if let Some(parent) = options.managed_parent {
+            let shutdown = Arc::clone(&shutdown);
+            tasks.spawn(async move {
+                shutdown.wait_for_managed_parent(parent).await;
+                ("managed-parent", Ok(()))
+            });
+        }
         let services = ApplicationServices::build(
             config,
             plugin,
@@ -99,6 +115,7 @@ impl ApplicationRuntime {
             services,
             shutdown,
             status,
+            tasks,
         })
     }
 
@@ -113,7 +130,7 @@ impl ApplicationRuntime {
 
     /// Runs every component to completion, escalating unexpected stops and
     /// failures into a shutdown of the whole runtime.
-    pub(crate) async fn run_with_options(&self, options: RuntimeRunOptions) -> Result<()> {
+    pub(crate) async fn run_with_options(&mut self, options: RuntimeRunOptions) -> Result<()> {
         let services = &self.services;
         let shutdown = &self.shutdown;
         let status = &self.status;
@@ -165,7 +182,7 @@ impl ApplicationRuntime {
                 Arc::clone(&authorization),
             ))
         });
-        let mut tasks = JoinSet::new();
+        let tasks = &mut self.tasks;
 
         {
             let status = Arc::clone(status);
@@ -213,20 +230,6 @@ impl ApplicationRuntime {
                     "grpc-preview-server",
                     run_grpc_server(grpc_server, shutdown, stop).await,
                 )
-            });
-        }
-        {
-            let shutdown = Arc::clone(shutdown);
-            tasks.spawn(async move {
-                shutdown.wait_for_signal().await;
-                ("signal-handler", Ok(()))
-            });
-        }
-        if let Some(parent) = options.managed_parent {
-            let shutdown = Arc::clone(shutdown);
-            tasks.spawn(async move {
-                shutdown.wait_for_managed_parent(parent).await;
-                ("managed-parent", Ok(()))
             });
         }
         if options.interactive {

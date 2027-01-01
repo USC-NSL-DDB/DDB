@@ -112,21 +112,26 @@ impl ShutdownCtrl {
     ///
     /// The root task supervisor owns this future, so signal handling is joined
     /// with every other component instead of being detached.
-    pub async fn wait_for_signal(&self) {
+    /// Register synchronously before starting any child processes.
+    pub fn wait_for_signal(
+        self: &std::sync::Arc<Self>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let mut sigint =
             signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
         let mut sigterm =
             signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
         let mut shutdown = self.subscribe();
-
-        tokio::select! {
-            _ = sigint.recv() => {
-                self.trigger_once(ShutdownCause::SigInt);
+        let ctrl = self.clone();
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    ctrl.trigger_once(ShutdownCause::SigInt);
+                }
+                _ = sigterm.recv() => {
+                    ctrl.trigger_once(ShutdownCause::SigTerm);
+                }
+                _ = shutdown.changed() => {}
             }
-            _ = sigterm.recv() => {
-                self.trigger_once(ShutdownCause::SigTerm);
-            }
-            _ = shutdown.changed() => {}
         }
     }
 

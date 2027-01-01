@@ -42,9 +42,26 @@ impl Default for Args {
 pub enum Command {
     /// Run DDB as an API service without the stdin command loop.
     Serve(ServeArgs),
+    /// Manage independently distributed DDB plugins.
+    #[command(subcommand)]
+    Plugin(PluginCommand),
     /// Start the companion ddb-tui frontend.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Tui(TuiArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PluginCommand {
+    /// Verify a self-contained executable and install it by digest.
+    Install {
+        source: PathBuf,
+        /// Lowercase SHA-256 from the trusted publisher.
+        #[arg(long)]
+        sha256: String,
+        /// Absolute installation directory.
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(ClapArgs, Debug, Clone, Default)]
