@@ -121,6 +121,7 @@ impl SessionRequestBuilder {
 #[derive(Debug, Clone)]
 pub enum SessionStart {
     Attach(u64),
+    GdbPipe { argv: Vec<String>, symbols: String },
     Binary { path: String, args: Vec<String> },
 }
 
