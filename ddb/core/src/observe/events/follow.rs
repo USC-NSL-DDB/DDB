@@ -168,13 +168,6 @@ fn display(view: &View<'_>) -> Result<()> {
             );
         }
     }
-    for cycle in &view.wait_cycles {
-        println!(
-            "  Observed wait cycle {} -> {}",
-            cycle.join(" -> "),
-            cycle[0]
-        );
-    }
     for l in &view.links {
         println!("  {} --{}--> {} [{}]", l.from, l.kind, l.to, l.status);
     }

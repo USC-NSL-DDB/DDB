@@ -17,8 +17,8 @@ use tokio::{
 
 pub(crate) mod events;
 pub(crate) mod follow;
-pub(crate) mod panel;
 mod provider;
+pub(crate) mod publication;
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const REQUEST: &[u8] = b"{\"version\":1,\"operation\":\"snapshot\"}\n";

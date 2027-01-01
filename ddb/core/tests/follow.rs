@@ -21,10 +21,13 @@ fn journal(events: &[Value]) -> tempfile::NamedTempFile {
 }
 
 fn follow(records: &[Value], args: &[&str]) -> Output {
-    let path = journal(records);
+    replay(&journal(records), args)
+}
+
+fn replay(file: &tempfile::NamedTempFile, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ddb"))
         .args(["follow", "--json", "--from"])
-        .arg(path.path())
+        .arg(file.path())
         .args(args)
         .output()
         .unwrap()
@@ -60,7 +63,7 @@ fn trace_siblings_and_missing_receivers_are_never_substituted() {
     assert_eq!(reverse["contexts"][1]["id"], "a");
     let trace = view(&events, &["--trace", "trace"]);
     assert_eq!(trace["roots"], json!(["a", "b", "one"]));
-    assert_eq!(trace["wait_cycles"], json!([]));
+    assert_eq!(trace["incomplete"], false);
 }
 
 #[test]
@@ -108,44 +111,70 @@ fn traversal_bounds_fanout_and_stops_at_uncertain_edges() {
     assert_eq!(attempt["contexts"].as_array().unwrap().len(), 2);
     assert_eq!(attempt["links"][1]["status"], "inferred");
     assert_eq!(attempt["links"][2]["status"], "expired");
-    assert_eq!(attempt["wait_cycles"], json!([]));
+    assert_eq!(attempt["links"][3]["status"], "resolved");
+    assert_eq!(attempt["truncated"], false);
     let limited = view(&records, &["--context", "a", "--depth", "0"]);
     assert_eq!(limited["truncated"], true);
     assert_eq!(limited["links"][0]["status"], "depth_limit");
 }
 
 #[test]
-fn wait_diagnosis_requires_one_complete_observed_checkpoint() {
-    let mut records = vec![];
-    for (from, kind, to) in [
-        ("a", "waits_for", "lock2"),
-        ("lock2", "owned_by", "b"),
-        ("b", "waits_for", "lock1"),
-        ("lock1", "owned_by", "a"),
+fn provider_defined_cycles_preserve_history_and_source_sequences() {
+    let records = [
+        event(
+            "a",
+            json!([{"kind":"batch.next","to":"b","evidence":"observed"}]),
+        ),
+        event(
+            "b",
+            json!([{"kind":"batch.retry","to":"a","evidence":"observed"}]),
+        ),
+        event("a", json!([])),
+    ];
+    for (args, order) in [
+        (&["--context", "a"][..], [1, 2]),
+        (&["--context", "a", "--reverse"][..], [2, 1]),
     ] {
-        records.push(event(
-            from,
-            json!([{"kind":kind,"to":to,"evidence":"observed","expires_ms":9999999999999_u64}]),
-        ));
+        let graph = view(&records, args);
+        assert_eq!(graph["contexts"].as_array().unwrap().len(), 2);
+        let history = &graph["contexts"][0]["events"];
+        assert_eq!(history[0]["seq"], 1);
+        assert_eq!(history[0]["occurred_ms"], 100);
+        assert_eq!(history[1]["seq"], 3);
+        assert!(history[1].get("links").is_none());
+        let links = graph["links"].as_array().unwrap();
+        assert_eq!(links.len(), 2);
+        for (link, seq) in links.iter().zip(order) {
+            assert_eq!(link["seq"], seq);
+            let source = &records[seq - 1];
+            assert_eq!(link["from"], source["context"]);
+            assert_eq!(link["to"], source["links"][0]["to"]);
+            assert_eq!(link["kind"], source["links"][0]["kind"]);
+            assert_eq!(link["evidence"], "observed");
+            assert_eq!(link["status"], "resolved");
+        }
     }
-    assert_eq!(
-        view(&records, &["--list"])["wait_cycles"],
-        json!([["a", "lock2", "b", "lock1"]])
-    );
-    for (key, value) in [
-        ("evidence", json!("inferred")),
-        ("expires_ms", json!(1)),
-        ("kind", json!("calls")),
-    ] {
-        let mut changed = records.clone();
-        changed[0]["links"][0][key] = value;
-        assert_eq!(view(&changed, &["--list"])["wait_cycles"], json!([]));
+}
+
+#[test]
+fn sequence_jumps_gaps_and_filters_mark_history_incomplete() {
+    for (seq, gap, filtered) in [(2, 0, false), (1, 1, false), (1, 0, true)] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut record = event("a", json!([]));
+        record["seq"] = json!(seq);
+        writeln!(
+            file,
+            "{}",
+            json!({"event":record,"gap":gap,"filtered":filtered})
+        )
+        .unwrap();
+        let output = replay(&file, &["--list"]);
+        assert!(output.status.success());
+        let graph: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(graph["incomplete"], true);
+        assert_eq!(graph["truncated"], false);
+        assert_eq!(graph["roots"], json!(["a"]));
     }
-    records[0]["occurred_ms"] = json!(101);
-    assert_eq!(view(&records, &["--list"])["wait_cycles"], json!([]));
-    records[0]["occurred_ms"] = json!(100);
-    records.push(event("a", json!([])));
-    assert_eq!(view(&records, &["--list"])["wait_cycles"], json!([]));
 }
 
 #[test]
