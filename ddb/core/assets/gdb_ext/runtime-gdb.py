@@ -373,17 +373,17 @@ class SwitchContextMICmd(gdb.MICommand):
             reg_map = REGISTER_MAP[get_architecture()]
             reg_to_set = map(lambda reg_pair: tuple(reg_pair.split("=")), arguments)
             old_ctx: Dict[str, int] = {}
-            gdb.execute("select-frame 0")
             for reg_alias, val in reg_to_set:
                 try:
                     reg_real = reg_map[Reg(reg_alias)]
-                    # extract the current value for that register.
-                    reg_val_to_save = int(gdb.parse_and_eval(f"${reg_real}"))
-                    # save it to the old context with register alias name.
-                    old_ctx[str(reg_alias)] = reg_val_to_save
                 except KeyError:
                     continue
+                # A PC or stack write can make GDB reselect an older frame.
+                # Always save and change the live register, never an unwound one.
+                gdb.newest_frame().select()
+                old_ctx[reg_alias] = int(gdb.parse_and_eval(f"${reg_real}"))
                 gdb.parse_and_eval(f"${reg_real} = {val}")
+            gdb.newest_frame().select()
             return {"message": "success", "old_ctx": old_ctx}
         except Exception as e:
             return {"message": "error", "old_ctx": {}, "error": str(e)}
