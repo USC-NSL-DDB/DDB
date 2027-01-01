@@ -216,6 +216,19 @@ impl DebuggerBackend for GdbBackend {
             SessionMode::Local(SessionStart::Attach(pid)) => {
                 builder.add(GdbCmd::TargetAttach(*pid));
             }
+            SessionMode::Local(SessionStart::GdbPipe { argv, symbols }) => {
+                if !symbols.is_empty() {
+                    builder.add(GdbCmd::FileExecAndSym(symbols.clone()));
+                }
+                // GDB passes the pipe command to a POSIX shell. Quote every
+                // argument here, before the independent MI string encoding.
+                let command = argv
+                    .iter()
+                    .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                builder.add(GdbCmd::ConsoleExec(format!("target remote | {command}")));
+            }
             _ => return Err(anyhow!("Invalid mode for remote attach")),
         }
 
@@ -289,6 +302,44 @@ mod tests {
     use crate::{
         dbg_ctrl::TransportSpec, plugin::resolve_framework_plugin, session::SessionRequestBuilder,
     };
+
+    #[test]
+    fn pipe_attach_quotes_argv_and_loads_symbols_before_connecting() {
+        let config = Config::default();
+        let plugin = resolve_framework_plugin(&config);
+        let request = SessionRequestBuilder::from_config(&config)
+            .mode(SessionMode::Local(SessionStart::GdbPipe {
+                argv: vec!["my helper".into(), "a'b".into(), "$HOME".into(), "".into()],
+                symbols: "/tmp/local symbols".into(),
+            }))
+            .transport(TransportSpec::Local)
+            .build()
+            .unwrap();
+        let plan = GdbBackend
+            .build_remote_attach_commands(
+                &config,
+                &request,
+                plugin.as_ref(),
+                &plugin.debugger_bootstrap(&config),
+                &DebuggerSessionContext::for_test("0123456789abcdef0123456789abcdef"),
+            )
+            .unwrap();
+        let pos = plan
+            .commands
+            .iter()
+            .position(|s| s.contains("target remote"))
+            .unwrap();
+        assert!(plan.commands[pos - 1].contains("-file-exec-and-symbols"));
+        let command: String = serde_json::from_str(
+            plan.commands[pos]
+                .trim()
+                .strip_prefix("-interpreter-exec console ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(command, r"target remote | 'my helper' 'a'\''b' '$HOME' ''");
+        assert!(!plan.commands.iter().any(|s| s.contains("-target-attach")));
+    }
 
     #[test]
     fn native_setup_runs_once_for_launch_and_attach_without_lldb_commands() {

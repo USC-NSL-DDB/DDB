@@ -152,6 +152,7 @@ async fn run_backend_inner(
     if let Some(reporter) = &startup.reporter {
         reporter.set_phase("config_validation");
     }
+    observe::follow::validate(&config)?;
     for (index, session) in config.static_sessions.iter().enumerate() {
         session::factory::validate_static_session_config(config.as_ref(), session)
             .with_context(|| format!("invalid StaticSessions[{index}]"))?;

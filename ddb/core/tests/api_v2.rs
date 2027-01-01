@@ -33,6 +33,47 @@ fn rpc(service: &str, method: &str) -> String {
     format!("{RPC_ROOT}/ddb.api.v2.{service}/{method}")
 }
 
+#[test]
+fn observation_panel_refreshes_and_replaces_stale_data_on_failure() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("provider");
+    fs::write(&executable, r#"#!/bin/sh
+read -r request
+test ! -f "$0.failed" || exit 1
+echo '{"version":1,"provider":"example.workers","targets":[{"id":"a-1","name":"worker","values":{"depth":17}}]}'
+"#).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ddb = DdbProcess::spawn_with_v2_conf(
+        &[mock_session()],
+        &format!("  observation_provider: {}", executable.display()),
+    );
+    ddb.wait_for_sessions_len(1);
+    let wait_panel = |expected: &str| {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        loop {
+            let (status, response) = ddb.api_post_json_with_bearer(
+                &rpc("DebuggerService", "ListExtensionStates"),
+                &json!({"extensionId": "ddb.observations"}),
+                V2_TEST_READ_TOKEN,
+            );
+            assert_eq!(status, StatusCode::OK);
+            let payload = &response["extensionStates"][0]["payloads"][0]["payloadJson"];
+            if let Some(data) = payload.as_str().filter(|s| s.contains(expected)) {
+                let table: Value = serde_json::from_str(data).unwrap();
+                return table["presentations"]["observations"]["rows"].clone();
+            }
+            assert!(Instant::now() < deadline, "{response}");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let rows = wait_panel("depth");
+    assert_eq!(rows[1], json!(["worker", "depth", "17"]));
+    fs::write(dir.path().join("provider.failed"), "").unwrap();
+    let rows = wait_panel("Provider failed");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+}
+
 fn proto_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()

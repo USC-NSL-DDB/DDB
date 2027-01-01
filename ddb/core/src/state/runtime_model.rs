@@ -235,6 +235,11 @@ impl RuntimeModel {
         self.changes.subscribe()
     }
 
+    pub(crate) fn extension_state_changed(&self) {
+        // Extension resources are reconciled in the topology projection.
+        self.notify_change(RuntimeChange::topology());
+    }
+
     pub(crate) fn execution_control_epoch(&self) -> Arc<super::ExecutionControl> {
         self.execution_control_epoch.clone()
     }
