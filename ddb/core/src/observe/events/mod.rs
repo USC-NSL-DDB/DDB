@@ -3,7 +3,6 @@ pub(crate) mod follow;
 mod graph;
 mod model;
 mod stream;
-mod waits;
 
 use anyhow::{ensure, Result};
 use clap::Args;
