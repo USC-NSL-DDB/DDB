@@ -323,6 +323,9 @@ pub struct Conf {
     pub sudo: bool,
     #[serde(default)]
     pub on_exit: OnExit,
+    /// Explicitly trusted local packages and their callback grants.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugin::host::Package>,
     #[serde(default = "default_auto_shutdown")]
     pub auto_shutdown: bool, // whether to auto shutdown the DDB when all debuggee processes exit.
     /// Trusted local helper for dynamic GDB attachment to a single group.
@@ -390,6 +393,7 @@ impl Default for Conf {
             observation_provider: None,
             sudo: false,
             on_exit: OnExit::default(),
+            plugins: Vec::new(),
             auto_shutdown: true,
             follow_provider: None,
             follow_symbols: None,

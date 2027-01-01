@@ -1437,6 +1437,41 @@ async fn gdb_execution(status: crate::state::ThreadStatus) -> GdbExecution {
 }
 
 #[tokio::test(start_paused = true)]
+async fn guarded_step_waits_for_the_previous_inspection_reply() {
+    use crate::cmd_flow::{input::ParsedInputCmd, router::Target};
+    let fixture = gdb_execution(crate::state::ThreadStatus::STOPPED).await;
+    let inspection = fixture.handle.submit(command()).await.unwrap();
+    let (_, written) = receive_write(&fixture.requests).await;
+    written.send(Ok(())).unwrap();
+
+    let guard = Arc::new(CountingGuard::default());
+    let mut next = ParsedInputCmd {
+        external_token: None,
+        prefix: "-exec-next".into(),
+        args: String::new(),
+        target: Target::Thread(fixture.model.global_thread_ids_for_session(1)[0]),
+        metadata: Default::default(),
+    };
+    next.metadata.dispatch_guard = Some(guard.clone());
+    let (step, ()) = tokio::join!(fixture.service.next(next), async {
+        // Withhold the reply after the inspection write was acknowledged.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(guard.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(fixture.requests.is_empty());
+        fixture.stdout(b"1^done\n");
+        inspection.complete().await.unwrap();
+
+        let (wire, written) = receive_write(&fixture.requests).await;
+        assert_eq!(wire.lines().last(), Some("2-exec-next"));
+        assert_eq!(guard.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        written.send(Ok(())).unwrap();
+        fixture.stdout(b"2^running\n");
+    });
+    step.unwrap();
+    stop(&fixture.handle, fixture.task).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn signal_waits_for_the_native_stop_after_interrupt_acknowledgment() {
     let fixture = gdb_execution(crate::state::ThreadStatus::RUNNING).await;
     let (signal, ()) = tokio::join!(fixture.send_signal(), async {

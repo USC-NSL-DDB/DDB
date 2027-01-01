@@ -1,16 +1,14 @@
 # Authoring DDB API extensions
 
-DDB extensions add discoverable, namespaced state and actions without adding
-untyped fields to core debugger resources. An extension provider depends only
-on `ddb-api-extension` and `ddb-api-types`; it does not receive Axum/Tonic
-objects, bearer credentials, or direct access to DDB's mutable runtime model.
+For third-party plugins, start with the [installed plugin guide](installed-plugins.md).
+It covers private distribution, registration of multiple providers and scoped
+debugger calls against a prebuilt DDB. Clients discover the same API v2
+descriptors and schemas for all providers.
 
-The complete independent example is
-[`examples/extensions/sample-extension`](../../examples/extensions/sample-extension).
-It is also used by the backend service tests and the reference TUI renderer, so
-it detects drift at both sides of the public boundary.
+## Built-in provider lifecycle
 
-## Provider lifecycle
+The [sample Rust provider](../../examples/extensions/sample-extension)
+exercises the internal adapter used by linked integrations.
 
 Implement `ExtensionProvider` with four responsibilities:
 
@@ -26,12 +24,9 @@ Implement `ExtensionProvider` with four responsibilities:
 4. `invoke()` handles a validated action asynchronously and returns a bounded
    payload matching its declared response schema.
 
-A framework integration registers providers as `Arc<dyn ExtensionProvider>`
-through `FrameworkPlugin::api_extensions`. The initial public surface uses
-normal Rust linkage. DDB deliberately does not load arbitrary Rust dynamic
-libraries: Rust has no stable plugin ABI, and a provider loaded into-process has
-the backend's privileges. A separately deployed integration should use the
-public API rather than relying on a `.so` ABI.
+Linked integrations register providers through `FrameworkPlugin::api_extensions`.
+Installed plugins use a supervised process and a versioned protocol. Both paths
+share the same extension registry.
 
 ## Descriptor and schema rules
 
@@ -65,41 +60,12 @@ and JSON shape. It does not implement each extension's business schema. The
 provider remains responsible for semantic JSON Schema validation and for
 returning `ProviderErrorKind::InvalidRequest` on invalid action data.
 
-## Generic presentation document
+## Client rendering
 
-The descriptor vocabulary is intentionally limited to `TABLE`, `TREE`,
-`KEY_VALUE`, `TEXT`, and `ACTION`. It is data, not executable UI. A generic
-frontend may ignore an unknown kind or malformed entry and continue rendering
-core debugger state.
-
-For the built-in generic renderer, a JSON state payload uses this version-one
-shape:
-
-```json
-{
-  "presentations": {
-    "table_id": {"rows": [["cell 1", "cell 2"]]},
-    "summary_id": {"entries": [{"key": "workers", "value": "2"}]},
-    "tree_id": {
-      "nodes": [
-        {"label": "root", "value": "optional", "children": []}
-      ]
-    },
-    "text_id": {"text": "provider ready"},
-    "action_id": {"enabled": true}
-  }
-}
-```
-
-The keys match presentation IDs in the descriptor. Table cells and key/value
-values may be JSON scalars or containers; generic clients render non-strings as
-compact JSON. Table rows, key/value entries, and flattened tree rows are capped
-by the frontend as well as the server payload bound. Tree depth is capped.
-Extension-specific frontends may use the registered schema for richer views,
-but cannot require other clients to understand it.
-
-The `panels` array accepted by `ddb-tui` is a one-way v1 compatibility path for
-old built-ins. New providers must use `presentations`.
+The reference TUI can render optional presentation hints from some linked
+providers. Independent clients can consume typed state and actions directly.
+An installed plugin publishes ordinary JSON state and schemas. It needs no
+presentation hints or UI code.
 
 ## Actions, events, and state changes
 
@@ -113,8 +79,8 @@ messages are not exposed; clients receive stable sanitized error categories.
 The descriptor's `idempotent` flag describes extension semantics. Regardless
 of that flag, DDB requires an idempotency key and deduplicates an identical
 retry during operation retention. Authors should make actions genuinely safe
-under one admitted invocation and must not perform unbounded work. Provider
-execution currently has a 30-second server bound.
+under one admitted invocation and must not perform unbounded work. The server bounds provider execution to 30 seconds. Installed plugins also
+have a five-second transport deadline.
 
 Changed state is observed by DDB's detached projection bridge and published as
 revisioned `EXTENSION_STATE_CHANGED` upserts. Declared extension event types

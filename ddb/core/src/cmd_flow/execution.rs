@@ -8,7 +8,7 @@ use crate::{
     common::Config,
     debugger::{DebuggerBackend, DebuggerSignal},
     feature::proclet_restore::ProcletRestorationMgr,
-    state::{LocalThreadId, RuntimeModel, ThreadContext},
+    state::{GlobalThreadId, LocalThreadId, RuntimeModel, ThreadContext},
 };
 
 use super::{
@@ -122,13 +122,7 @@ impl ExecutionService {
         let signal = signal_argument(&command.args)?;
         let session_id = match command.target {
             Target::Session(session_id) => session_id,
-            Target::Thread(global_thread_id) => {
-                let LocalThreadId(session_id, _) = self
-                    .model
-                    .local_thread_id(global_thread_id)
-                    .ok_or_else(|| anyhow!("Unknown global thread {}", global_thread_id))?;
-                session_id
-            }
+            Target::Thread(thread) => self.thread_session(thread)?,
             _ => bail!("-send-signal command should specify a thread or session"),
         };
 
@@ -281,13 +275,33 @@ impl ExecutionService {
         Ok(())
     }
 
+    fn thread_session(&self, thread: GlobalThreadId) -> Result<u64> {
+        let LocalThreadId(session_id, _) = self
+            .model
+            .local_thread_id(thread)
+            .ok_or_else(|| anyhow!("Unknown global thread {}", thread))?;
+        Ok(session_id)
+    }
+
     async fn thread_command(
         &self,
         command: ParsedInputCmd,
         operation: &'static str,
     ) -> Result<CommandOutcome> {
-        require_thread_target(&command.target, operation)?;
-        let response = self.executor.execute_parsed(command).await?;
+        let thread = require_thread_target(&command.target, operation)?;
+        let response = if command.metadata.dispatch_guard.is_some() {
+            // A reply queued during stop validation vetoes dispatch. Drain
+            // earlier inspections under the same session lease as Continue.
+            let transaction = self
+                .transactions
+                .begin(self.thread_session(thread)?)
+                .await?;
+            self.executor
+                .execute_parsed_exclusive(command, Target::Thread(thread), transaction.lease())
+                .await?
+        } else {
+            self.executor.execute_parsed(command).await?
+        };
         Ok(CommandOutcome::silent(response))
     }
 }
@@ -307,9 +321,9 @@ fn prepare_context_switch_args(registers: &ThreadContext) -> String {
         .join(" ")
 }
 
-fn require_thread_target(target: &Target, operation: &str) -> Result<()> {
-    if matches!(target, Target::Thread(_)) {
-        Ok(())
+fn require_thread_target(target: &Target, operation: &str) -> Result<GlobalThreadId> {
+    if let Target::Thread(thread) = target {
+        Ok(*thread)
     } else {
         bail!(
             "{} command should specify a thread id by --thread <gtid>",

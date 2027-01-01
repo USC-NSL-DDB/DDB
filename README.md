@@ -150,7 +150,8 @@ cross the same public API available to community clients:
   `ddb-api-conformance`
 - [TypeScript SDK](ddb/sdk/typescript/README.md)
 - [Python SDK](ddb/sdk/python/README.md)
-- [extension authoring](ddb/docs/api/extension-authoring.md)
+- [installing and writing headless plugins](ddb/docs/api/installed-plugins.md)
+- [built-in extension providers](ddb/docs/api/extension-authoring.md)
 - [two-binary/one-command ADR](ddb/docs/api/adr/0006-two-binaries-one-command.md)
 - [integrated debugger user guide](ddb/docs/ddb-tui-user-guide.md)
 - [integrated 0.1 release notes](ddb/docs/releases/ddb-tui-integrated-0.1.md)
