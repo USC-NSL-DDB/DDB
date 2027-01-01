@@ -1,25 +1,24 @@
-//! Read-only, one-shot external providers. No debugger control is delegated.
+//! Shared snapshot and event ingestion for local providers.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use futures::future::join_all;
-use nix::{
-    sys::signal::{killpg, Signal},
-    unistd::Pid,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    io::AsyncReadExt,
     time::{sleep, timeout},
 };
+
+pub(crate) mod events;
+pub(crate) mod follow;
+pub(crate) mod panel;
+mod provider;
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const REQUEST: &[u8] = b"{\"version\":1,\"operation\":\"snapshot\"}\n";
@@ -108,12 +107,7 @@ fn now_ms() -> u128 {
 fn decode(bytes: &[u8]) -> Result<Response> {
     let mut response: Response = serde_json::from_slice(bytes).context("invalid snapshot")?;
     ensure!(response.version == 1, "unsupported provider version");
-    ensure!(
-        response.provider.split('.').count() >= 2
-            && response.provider.split('.').all(|part| !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
-        "expected a dotted provider name"
-    );
+    provider::validate_name(&response.provider)?;
     let mut ids = BTreeSet::new();
     for target in &mut response.targets {
         ensure!(
@@ -134,41 +128,21 @@ fn decode(bytes: &[u8]) -> Result<Response> {
 }
 
 async fn collect(path: &Path, deadline: Duration) -> Result<Response> {
-    let mut child = Command::new(path)
-        .process_group(0)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("cannot start provider")?;
-    let group = Pid::from_raw(child.id().context("missing provider pid")? as i32);
     let exchange = async {
-        let mut input = child.stdin.take().context("missing provider input")?;
-        input.write_all(REQUEST).await?;
-        drop(input);
-        let mut output = child
-            .stdout
-            .take()
-            .context("missing provider output")?
-            .take(MAX_RESPONSE + 1);
+        let (mut process, stdout) = provider::ProviderProcess::start(path, REQUEST).await?;
+        let mut output = stdout.take(MAX_RESPONSE + 1);
         let mut bytes = Vec::new();
         output.read_to_end(&mut bytes).await?;
         ensure!(
             bytes.len() as u64 <= MAX_RESPONSE,
             "provider response exceeds 4 MiB"
         );
-        let status = child.wait().await?;
-        ensure!(status.success(), "provider exited with {status}");
+        process.finish().await?;
         decode(&bytes)
     };
-    let result = timeout(deadline, exchange).await;
-    if !matches!(result, Ok(Ok(_))) && child.id().is_some() {
-        // A provider may itself be waiting on a helper holding stdout open.
-        let _ = killpg(group, Signal::SIGKILL);
-        let _ = child.wait().await;
-    }
-    result.context("provider deadline exceeded")?
+    timeout(deadline, exchange)
+        .await
+        .context("provider deadline exceeded")?
 }
 
 impl Capture {
@@ -191,13 +165,16 @@ impl Capture {
         } else {
             "best-effort"
         };
-        let fields: BTreeSet<_> = self.targets.iter().flat_map(|t| t.values.keys()).collect();
-        for field in fields {
-            if self
-                .targets
-                .iter()
-                .any(|t| t.values.get(field) != first.values.get(field))
-            {
+        let mut fields = BTreeMap::new();
+        for target in &self.targets {
+            for (field, value) in &target.values {
+                let (original, count, different) = fields.entry(field).or_insert((value, 0, false));
+                *count += 1;
+                *different |= *original != value;
+            }
+        }
+        for (field, (_, count, different)) in fields {
+            if different || count != self.targets.len() {
                 self.differing_fields.push(field.clone());
             }
         }
@@ -222,7 +199,7 @@ impl Capture {
                 println!("  coordinate = {c:?}");
             }
             for (field, value) in &t.values {
-                let marker = if self.differing_fields.contains(field) {
+                let marker = if self.differing_fields.binary_search(field).is_ok() {
                     '*'
                 } else {
                     ' '
@@ -243,6 +220,21 @@ impl Capture {
 }
 
 pub async fn run(options: Options) -> Result<()> {
+    interruptible(sample(options)).await
+}
+
+async fn interruptible(work: impl std::future::Future<Output = Result<()>>) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        _ = interrupt.recv() => bail!("observation interrupted"),
+        _ = terminate.recv() => bail!("observation terminated"),
+        result = work => result,
+    }
+}
+
+async fn sample(options: Options) -> Result<()> {
     ensure!(
         options.providers.len() <= 16,
         "at most 16 providers per sample"

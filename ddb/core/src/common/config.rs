@@ -157,6 +157,9 @@ pub struct StaticSessionConfig {
     pub binary_path: String,
     #[serde(default)]
     pub binary_args: Vec<String>,
+    /// Local GDB starts this argv as a remote serial protocol transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdb_remote_pipe: Option<Vec<String>>,
     #[serde(default)]
     pub stop_at_entry: bool,
     /// Optional session-specific shutdown policy. When omitted, Conf.on_exit
@@ -179,6 +182,7 @@ impl Default for StaticSessionConfig {
             start_mode: StaticSessionStartMode::default(),
             binary_path: String::new(),
             binary_args: Vec::new(),
+            gdb_remote_pipe: None,
             stop_at_entry: false,
             on_exit: None,
             mock: MockSessionConfig::default(),
@@ -313,12 +317,21 @@ fn default_api_output_event_bytes() -> usize {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Conf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_provider: Option<std::path::PathBuf>,
     #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
     pub on_exit: OnExit,
     #[serde(default = "default_auto_shutdown")]
     pub auto_shutdown: bool, // whether to auto shutdown the DDB when all debuggee processes exit.
+    /// Trusted local helper for dynamic GDB attachment to a single group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_symbols: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_group: Option<String>,
     #[serde(default = "default_api_svr_port")]
     pub api_server_port: u16,
     /// Address for the HTTP API listener. Remote addresses are rejected by
@@ -374,9 +387,13 @@ pub struct Conf {
 impl Default for Conf {
     fn default() -> Self {
         Self {
+            observation_provider: None,
             sudo: false,
             on_exit: OnExit::default(),
             auto_shutdown: true,
+            follow_provider: None,
+            follow_symbols: None,
+            follow_group: None,
             api_server_port: default_vals::DEFAULT_API_SVR_PORT,
             api_server_bind: default_api_server_bind(),
             api_grpc_preview_port: None,
