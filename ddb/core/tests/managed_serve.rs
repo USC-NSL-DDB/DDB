@@ -499,3 +499,55 @@ fn managed_server_shuts_down_when_its_launcher_exits() {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn termination_during_registration_retires_the_plugin() {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let config = root.join("ddb.yaml");
+    let tokens = root.join("tokens.json");
+    let marker = root.join("plugin.pid");
+    let plugin = root.join("plugin");
+    write_tokens(&tokens);
+    // Read the greeting and stall before registration.
+    let script = format!(
+        "#!/usr/bin/python3 -I\nimport os, time\ninput()\nwith open({marker:?}, 'w') as f:\n    print(os.getpid(), file=f)\ntime.sleep(15)\n"
+    );
+    fs::write(&plugin, &script).unwrap();
+    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    let settings = serde_json::json!({
+        "Framework":"unspecified",
+        "Conf":{
+            "auto_shutdown":false, "base_dir":root.join("state"), "log_dir":root.join("logs"),
+            "Debugger":{"backend":"mock"},
+            "plugins":[{"id":"lab.stalled", "path":plugin, "sha256":digest}]
+        }
+    });
+    fs::write(&config, settings.to_string()).unwrap();
+    let mut ddb = spawn_managed(&config, &tokens, &root.join("startup.json"));
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(&marker)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            break pid;
+        }
+        assert!(ddb.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    kill(Pid::from_raw(ddb.id() as i32), Signal::SIGTERM).unwrap();
+    let status = wait_for_exit(&mut ddb);
+    assert!(status.code().is_some() && !status.success(), "{status}");
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "plugin survived shutdown"
+    );
+}

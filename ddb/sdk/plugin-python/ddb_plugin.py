@@ -121,6 +121,8 @@ class Invocation:
         self._available = False
         self._wire.send(type="list_frames", epoch=self._epoch, call=self._call, limit=limit)
         reply = self._wire.read()
+        if reply == {"type": "frames_error", "epoch": self._epoch, "call": self._call}:
+            raise RuntimeError("stack unavailable for this stop")
         if (
             reply is None
             or set(reply) != {"type", "epoch", "call", "value"}

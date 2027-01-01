@@ -112,7 +112,9 @@ excluding LF. Reserve stdout for protocol messages. The SDK defines the
   `error` without exception details. The SDK uses object inputs and outputs.
 - A granted action can first send one `list_frames` with a limit of 1–32.
   DDB replies with `frames` for the admitted stop only. The plugin cannot
-  select another thread. The callback and action input each have a 48 KiB
+  select another thread. A failed read returns `frames_error` with the same
+  epoch and call ID. Reply with `error` to finish the call. Other actions
+  remain usable. The callback and action input each have a 48 KiB
   limit. Frame data is detached before leaving DDB.
 - DDB allows up to 16 packages of at most 32 MiB each. Each package has a
   single active call and no waiting queue. A busy package returns unavailable.

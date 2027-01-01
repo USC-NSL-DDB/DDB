@@ -179,11 +179,12 @@ async fn run_backend_inner(
     if let Some(reporter) = &startup.reporter {
         reporter.set_phase("service_startup");
     }
-    let runtime = ApplicationRuntime::new_with_options(
+    let mut runtime = ApplicationRuntime::new_with_options(
         config,
         plugin,
         backend,
         RuntimeConstructionOptions {
+            managed_parent: startup.managed_parent,
             allow_ephemeral_api_port: startup.allow_ephemeral_api_port,
         },
     )
@@ -195,7 +196,6 @@ async fn run_backend_inner(
     let run_result = runtime
         .run_with_options(RuntimeRunOptions {
             interactive: startup.interactive,
-            managed_parent: startup.managed_parent,
             command_workers,
             remove_auth_token_after_load: startup.remove_auth_token_after_load,
             startup_reporter: startup.reporter,

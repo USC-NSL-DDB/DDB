@@ -894,6 +894,8 @@ serve("lab.probe","1",[
     let mut ddb =
         DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
     ddb.wait_for_sessions_len(1);
+    ddb.wait_for_stdout_count("thread-created", 1);
+    ddb.wait_for_stdout_count("*stopped", 1);
     let read = |method: &str, params: Value| {
         let (status, data) = ddb.api_post_json_with_bearer(
             &rpc("DebuggerService", method),
@@ -919,6 +921,7 @@ serve("lab.probe","1",[
         json!({"target":{"session":{"sessionId":session}}}),
     )["threads"][0]["threadId"]
         .clone();
+    wait_for_frames(&ddb, thread.as_str().unwrap(), V2_TEST_READ_TOKEN);
     let target = json!({"thread":{"threadId":thread}});
     let execution = read("GetExecutionState", json!({"target":target}));
     let state = &execution["executionState"];
