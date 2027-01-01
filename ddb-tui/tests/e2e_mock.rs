@@ -244,7 +244,7 @@ fn greeter_auto_attach_single_config_managed_terminal_workflow() {
     };
     let _server = spawn_app("server", format!("--port={app_port}"));
     tui.wait_for_current_frame(|screen| screen.contains("1 sessions"));
-    tui.click_topology_thread("tui-server");
+    tui.select_attached_greeter("tui-server");
     let server_source = workspace.join("greeter_server.cc");
     let server_line = fs::read_to_string(&server_source)
         .unwrap()
@@ -282,7 +282,7 @@ fn greeter_auto_attach_single_config_managed_terminal_workflow() {
     }
     let _client = spawn_app("client", format!("--target=127.0.0.1:{app_port}"));
     tui.wait_for_current_frame(|screen| screen.contains("2 sessions · 2 groups"));
-    tui.click_topology_thread("tui-client");
+    tui.select_attached_greeter("tui-client");
     // Continue the attached client. The server's native RPC breakpoint must hit.
     tui.send(b"\x1b[15~");
     tui.wait_for_current_frame(|screen| screen.contains("[1 hit]"));
@@ -441,7 +441,7 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     };
     let _server = spawn_app("server", format!("--port={app_port}"));
     ddb.wait_for_snapshot(|s| s.sessions.len() == 1 && !s.threads.is_empty());
-    tui.click_topology_thread("tui-server");
+    tui.select_attached_greeter("tui-server");
     let server_source = workspace.join("greeter_server.cc");
     let server_line = fs::read_to_string(&server_source)
         .unwrap()
@@ -490,7 +490,7 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     // rendered membership before scanning: the client sorts above the server
     // and would otherwise be inserted behind an already advancing search.
     tui.wait_for_current_frame(|frame| frame.contains("2 sessions · 2 groups"));
-    tui.click_topology_thread("tui-client");
+    tui.select_attached_greeter("tui-client");
     let client_source = workspace.join("greeter_client.cc");
     let client_line = fs::read_to_string(&client_source)
         .unwrap()
@@ -3680,6 +3680,17 @@ impl Tui {
         self.wait_for("DDB Timeline");
         self.send(b"\x1b3");
         self
+    }
+
+    fn select_attached_greeter(&mut self, session_label: &str) {
+        self.click_topology_thread(session_label);
+        // A thread can appear before the attach stop takes focus. Wait for
+        // its trigger marker so that stop cannot redirect manual navigation.
+        self.wait_for_current_frame(|screen| {
+            topology_thread_row(screen, session_label)
+                .and_then(|row| screen.lines().nth(row - 1))
+                .is_some_and(|line| line.chars().take(33).any(|ch| ch == '!'))
+        });
     }
 
     fn click_topology_thread(&mut self, session_label: &str) {
