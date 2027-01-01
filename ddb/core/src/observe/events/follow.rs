@@ -71,13 +71,7 @@ async fn replay(path: &Path) -> Result<History> {
         file.metadata().await?.is_file(),
         "expected a regular event journal"
     );
-    read_records(BufReader::new(file), false).await
-}
-
-async fn read_records(
-    mut reader: impl tokio::io::AsyncBufRead + Unpin,
-    incomplete: bool,
-) -> Result<History> {
+    let mut reader = BufReader::new(file);
     let mut history = History::default();
     let mut buf = vec![];
     const MAX_LINE: u64 = 5 * 1024 * 1024;
@@ -98,7 +92,7 @@ async fn read_records(
         );
         ensure!(buf.ends_with(b"\n"), "truncated event journal");
         let row: Archived = serde_json::from_slice(&buf).context("invalid journal record")?;
-        history.add(row.event, incomplete || row.gap != 0 || row.filtered)?;
+        history.add(row.event, row.gap != 0 || row.filtered)?;
     }
     Ok(history)
 }
@@ -111,9 +105,7 @@ async fn inspect(options: Options) -> Result<()> {
     let history = if let Some(path) = &options.from {
         replay(path).await?
     } else if let Some(endpoint) = &options.endpoint {
-        let window =
-            super::live::fetch(endpoint, Duration::from_millis(options.timeout_ms.into())).await?;
-        read_records(window.journal.as_bytes(), window.incomplete()).await?
+        super::live::fetch(endpoint, Duration::from_millis(options.timeout_ms.into())).await?
     } else {
         let mut source = Stream::open(
             options
@@ -180,13 +172,6 @@ fn display(view: &View<'_>) -> Result<()> {
                 serde_json::to_string(&e.values)?
             );
         }
-    }
-    for cycle in &view.wait_cycles {
-        println!(
-            "  Observed wait cycle {} -> {}",
-            cycle.join(" -> "),
-            cycle[0]
-        );
     }
     for l in &view.links {
         println!("  {} --{}--> {} [{}]", l.from, l.kind, l.to, l.status);

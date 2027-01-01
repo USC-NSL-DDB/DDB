@@ -5,34 +5,48 @@ use ddb_api_client::{
     ClientConfig, DdbClient,
 };
 use ddb_api_extension::ExtensionProvider;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::Path, sync::Arc, time::Duration};
 use tokio::time::{interval, MissedTickBehavior};
 
-use super::{Record, Stream};
+use super::{graph::History, Record, Stream};
 use crate::{
-    observe::panel::{self, Publisher, Table},
+    observe::publication::{self, Definition, Publisher, MAX_BYTES},
     state::RuntimeModel,
 };
 
-const TABLE: Table = Table {
+const EXECUTIONS: Definition = Definition {
     id: "ddb.executions",
-    uri: "urn:ddb:executions:journal:v1",
+    uri: "urn:ddb:executions:state:v1",
     title: "Execution events",
     description: "Recent execution contexts and originating target instances",
-    presentation: "executions",
-    presentation_title: "Latest",
-    columns: &["Sequence", "Event", "Context", "Target"],
-    schema: r#"{"type":"object","required":["presentations","journal","status","evicted","gaps"],
-        "properties":{"presentations":{"type":"object"},"journal":{"type":"string"},
-        "status":{"enum":["waiting","live","ended","failed"]},"evicted":{"type":"integer","minimum":0},
-        "gaps":{"type":"integer","minimum":0}}}"#,
+    schema: include_str!("executions.schema.json"),
 };
+
+const MAX_RECORDS: usize = 64;
+// Reserve enough room for all field names, the longest status and two u64 counters.
+const ENVELOPE_BYTES: usize = 128;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Waiting,
+    Live,
+    Ended,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot<T> {
+    status: Status,
+    evicted: u64,
+    gaps: u64,
+    records: Vec<T>,
+}
 
 #[derive(Default)]
 struct Window {
-    records: VecDeque<(String, [String; 4])>,
+    records: VecDeque<(usize, Record)>,
     bytes: usize,
     evicted: u64,
     gaps: u64,
@@ -40,53 +54,45 @@ struct Window {
 
 impl Window {
     fn append(&mut self, record: Record) -> Result<()> {
+        // Include a separator so even an array of small records fits the budget.
+        let size = serde_json::to_vec(&record)?.len() + 1;
         self.gaps += record.gap;
-        let mut line = serde_json::to_string(&record)?;
-        line.push('\n');
-        let e = record.event;
-        self.bytes += line.len();
-        self.records
-            .push_back((line, [e.seq.to_string(), e.kind, e.context, e.target]));
-        while self.records.len() > 64 || self.bytes > 128 * 1024 {
-            let (line, _) = self.records.pop_front().expect("over capacity");
-            self.bytes -= line.len();
+        self.bytes += size;
+        self.records.push_back((size, record));
+        while self.records.len() > MAX_RECORDS || self.bytes + ENVELOPE_BYTES > MAX_BYTES {
+            let (size, _) = self.records.pop_front().expect("over capacity");
+            self.bytes -= size;
             self.evicted += 1;
         }
         Ok(())
     }
 
-    fn document(&self, status: &str) -> String {
-        let mut journal = String::with_capacity(self.bytes);
-        let mut rows = vec![[
-            "DDB".to_owned(),
-            status.to_owned(),
-            format!("{} evicted", self.evicted),
-            format!("{} gaps", self.gaps),
-        ]];
-        for (line, _) in &self.records {
-            journal.push_str(line);
-        }
-        rows.extend(self.records.iter().rev().map(|(_, row)| row.clone()));
-        json!({"presentations":{"executions":{"rows":rows}},"status":status,"evicted":self.evicted,
-               "gaps":self.gaps,"journal":journal})
-        .to_string()
+    fn document(&self, status: Status) -> String {
+        serde_json::to_string(&Snapshot {
+            status,
+            evicted: self.evicted,
+            gaps: self.gaps,
+            records: self.records.iter().map(|(_, record)| record).collect(),
+        })
+        .expect("execution events contain only JSON values")
     }
 }
 
 pub(crate) fn start(path: &Path, model: &Arc<RuntimeModel>) -> Result<Arc<dyn ExtensionProvider>> {
     let mut window = Window::default();
-    let (panel, publisher) = panel::channel(&TABLE, path, model, window.document("waiting"))?;
+    let (state, publisher) =
+        publication::channel(&EXECUTIONS, path, model, window.document(Status::Waiting))?;
     let path = path.to_owned();
     tokio::spawn(async move {
         tokio::select! {
             _ = publisher.closed() => {},
-            result = pump(&path,&mut window,&publisher) => {
-                let status = if result.is_ok() { "ended" } else { "failed" };
+            result = pump(&path, &mut window, &publisher) => {
+                let status = if result.is_ok() { Status::Ended } else { Status::Failed };
                 publisher.publish(window.document(status));
             }
         }
     });
-    Ok(panel)
+    Ok(state)
 }
 
 async fn pump(path: &Path, window: &mut Window, publisher: &Publisher) -> Result<()> {
@@ -101,7 +107,7 @@ async fn pump(path: &Path, window: &mut Window, publisher: &Publisher) -> Result
         loop {
             tokio::select! {
                 _ = refresh.tick(), if changed => {
-                    publisher.publish(window.document("live"));
+                    publisher.publish(window.document(Status::Live));
                     changed = false;
                 }
                 result = &mut next => {
@@ -115,88 +121,150 @@ async fn pump(path: &Path, window: &mut Window, publisher: &Publisher) -> Result
     }
 }
 
-#[derive(Deserialize)]
-pub(super) struct Snapshot {
-    pub journal: String,
-    status: String,
-    evicted: u64,
-    gaps: u64,
-}
-
-impl Snapshot {
-    pub fn incomplete(&self) -> bool {
-        self.status == "failed" || self.evicted != 0 || self.gaps != 0
+fn history(data: &str) -> Result<History> {
+    ensure!(
+        data.len() <= MAX_BYTES,
+        "execution window exceeds byte limit"
+    );
+    let snapshot: Snapshot<Record> = serde_json::from_str(data)?;
+    ensure!(
+        !snapshot.records.is_empty(),
+        "no recorded events (provider {:?})",
+        snapshot.status
+    );
+    ensure!(
+        snapshot.status != Status::Waiting,
+        "unexpected records before provider startup"
+    );
+    ensure!(
+        snapshot.records.len() <= MAX_RECORDS,
+        "execution window exceeds record limit"
+    );
+    let incomplete =
+        snapshot.status == Status::Failed || snapshot.evicted != 0 || snapshot.gaps != 0;
+    let mut history = History::default();
+    for record in snapshot.records {
+        history.add(
+            record.event,
+            incomplete || record.gap != 0 || record.filtered,
+        )?;
     }
+    Ok(history)
 }
 
-pub(super) async fn fetch(endpoint: &str, timeout: Duration) -> Result<Snapshot> {
+pub(super) async fn fetch(endpoint: &str, timeout: Duration) -> Result<History> {
     let mut config = ClientConfig::new(endpoint);
     config.bearer_token = std::env::var("DDB_API_TOKEN").ok();
     config.request_timeout = timeout;
     let client = DdbClient::new(config)?;
     let response = client
         .list_extension_states(ListExtensionStatesRequest {
-            extension_id: Some(TABLE.id.into()),
+            extension_id: Some(EXECUTIONS.id.into()),
             ..Default::default()
         })
         .await?;
     let json = response
         .extension_states
         .iter()
-        .filter(|e| e.extension_id == TABLE.id)
+        .filter(|e| e.extension_id == EXECUTIONS.id)
         .flat_map(|e| e.payloads.iter())
         .find_map(|p| match &p.payload {
             Some(extension_payload::Payload::PayloadJson(data))
-                if p.schema_uri == TABLE.uri && p.schema_version == "1" =>
+                if p.extension_id == EXECUTIONS.id
+                    && p.schema_uri == EXECUTIONS.uri
+                    && p.schema_version == "1"
+                    && p.media_type == "application/json" =>
             {
                 Some(data)
             }
             _ => None,
         })
         .context("backend has no execution events extension")?;
-    let snapshot: Snapshot = serde_json::from_str(json)?;
-    ensure!(
-        !snapshot.journal.is_empty(),
-        "no recorded events (provider {})",
-        snapshot.status
-    );
-    Ok(snapshot)
+    history(json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observe::events::graph::Root;
+    use serde_json::json;
+
+    fn record(seq: u64) -> Record {
+        let event = serde_json::from_value(json!({
+            "provider":"lab.runs","version":1,"epoch":"example","seq":seq,
+            "kind":"update","target":"server-1","context":"task"
+        }))
+        .unwrap();
+        Record {
+            event,
+            received_ms: 1,
+            gap: 0,
+            filtered: false,
+            capture: None,
+        }
+    }
 
     #[test]
-    fn window_shows_newest_first_but_replays_in_sequence_and_accounts_for_loss() {
+    fn evictions_retain_sequence_order_and_earlier_gap_counts() {
         let mut window = Window::default();
-        for seq in 1..=66_u64 {
-            let event=serde_json::from_value(json!({"provider":"lab.runs","version":1,"epoch":"example","seq":seq,"kind":"update","target":"server-1","context":"task"})).unwrap();
-            window
-                .append(Record {
-                    event,
-                    received_ms: 1,
-                    gap: 0,
-                    filtered: false,
-                    capture: None,
-                })
-                .unwrap();
+        for seq in 3..=68 {
+            let mut next = record(seq);
+            if seq == 3 {
+                next.gap = 2;
+            }
+            window.append(next).unwrap();
         }
-        let document = window.document("ended");
-        let data: serde_json::Value = serde_json::from_str(&document).unwrap();
-        assert_eq!(data["presentations"]["executions"]["rows"][1][0], "66");
-        let snapshot: Snapshot = serde_json::from_str(&document).unwrap();
-        assert_eq!(snapshot.evicted, 2);
-        assert!(snapshot.incomplete());
-        let seq = snapshot
-            .journal
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).unwrap()["event"]["seq"]
-                    .as_u64()
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(seq, (3..=66).collect::<Vec<_>>());
+        let document = window.document(Status::Ended);
+        let state: Snapshot<Record> = serde_json::from_str(&document).unwrap();
+        assert_eq!(state.evicted, 2);
+        assert_eq!(state.gaps, 2);
+        let retained: Vec<_> = state.records.iter().map(|r| r.event.seq).collect();
+        assert_eq!(retained, (5..=68).collect::<Vec<_>>());
+        let history = history(&document).unwrap();
+        assert!(history.query(Root::All, 0, false, 0).unwrap().incomplete);
+    }
+
+    #[test]
+    fn escaped_values_count_against_the_wire_limit() {
+        let mut window = Window::default();
+        for seq in 1..=3 {
+            let mut next = record(seq);
+            next.event
+                .values
+                .insert("data".into(), json!("\n".repeat(24 * 1024)));
+            window.append(next).unwrap();
+        }
+        let document = window.document(Status::Live);
+        assert!(document.len() <= MAX_BYTES);
+        let state: Snapshot<Record> = serde_json::from_str(&document).unwrap();
+        assert_eq!(state.records.len(), 2);
+        assert_eq!(state.evicted, 1);
+    }
+
+    #[test]
+    fn read_checks_window_bounds_and_preserves_terminal_failures() {
+        let mut window = Window::default();
+        assert!(history(&window.document(Status::Waiting)).is_err());
+        window.append(record(1)).unwrap();
+        for (status, expected) in [(Status::Ended, false), (Status::Failed, true)] {
+            let history = history(&window.document(status)).unwrap();
+            assert_eq!(
+                history.query(Root::All, 0, false, 0).unwrap().incomplete,
+                expected
+            );
+        }
+        let oversized = Snapshot {
+            status: Status::Ended,
+            evicted: 0,
+            gaps: 0,
+            records: (1..=65).map(record).collect(),
+        };
+        assert!(history(&serde_json::to_string(&oversized).unwrap()).is_err());
+        assert!(history(&format!(
+            "{}{}",
+            " ".repeat(MAX_BYTES),
+            window.document(Status::Ended)
+        ))
+        .is_err());
     }
 }

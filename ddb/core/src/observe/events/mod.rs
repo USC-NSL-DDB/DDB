@@ -4,11 +4,10 @@ mod graph;
 pub(crate) mod live;
 mod model;
 mod stream;
-mod waits;
 
 use anyhow::{ensure, Result};
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -50,13 +49,14 @@ pub(crate) struct Options {
     json: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Record {
     event: Event,
     received_ms: u128,
     gap: u64,
     filtered: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Only local CLI rules take later captures. Remote history uses the event itself.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     capture: Option<Capture>,
 }
 

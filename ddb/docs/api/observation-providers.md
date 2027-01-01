@@ -39,15 +39,27 @@ DDB launches each trusted executable directly once per sample. The provider inhe
 
 DDB compares complete selections of at least two targets from one provider with one coordinate. Without coordinates the comparison is best effort. Mixed providers or coordinates are incomparable. Partial captures are insufficient. Narrow a selection to compare a single cohort.
 
-## Use the same provider with a debugger session
+## Read the latest sample from a running backend
 
-Set `Conf.observation_provider` to the absolute path of one trusted executable in your session YAML. For example, after building the [paired binaries](../../../README.md), run from the checkout root with the example script above.
+Set `Conf.observation_provider` to the absolute path of one trusted executable in your session YAML and run `ddb serve ./debug.yaml`. The backend executes the provider with its own environment. Every API reader can see the sample, including attributes and errors. Restrict the provider output accordingly.
+
+With the service URL in `DDB_ENDPOINT` and a read token in `DDB_API_TOKEN`, request `ddb.observations` through API v2 `ListExtensionStates`.
 
 ```sh
-export DDB_TUI_PATH="$PWD/ddb-tui/target/debug/ddb-tui"
-ddb/target/debug/ddb tui ddb/examples/managed/mock.yaml --ddb-set "Conf.observation_provider=$PWD/workers.py"
+curl -fsS -H "Authorization: Bearer $DDB_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"extensionId":"ddb.observations"}' \
+  "$DDB_ENDPOINT/api/v2/rpc/ddb.api.v2.DebuggerService/ListExtensionStates" \
+  | jq '.extensionStates[0].payloads[0].payloadJson | fromjson'
 ```
 
-Focus Extensions with `0`. The Observations table shows the target name, instance ID, optional coordinate, values and any target error. With `ddb serve`, read the same table through API v2 `ListExtensionStates` for `ddb.observations`. The extension publishes changed rows through the state journal. Each sample has a ten-second deadline and the next starts two seconds after completion. Failures replace old rows. The limit is 1,000 rows and 128 KiB of cell data.
+The [state schema](../../core/src/observe/observations.schema.json) preserves the provider name and an array of targets. Identify a target by `provider` and `id`. Each target retains its name, attributes, typed JSON values, optional coordinate and any target error. A missing value remains distinct from an explicit null.
 
-The backend executes the provider with its own environment. Every API reader can see the projected fields. Restrict the provider output accordingly. This view samples independently of debugger stops. Use the CLI for frozen selections, comparisons and archival. See [extension authoring](extension-authoring.md) for linked API extensions.
+| Status | Meaning |
+| --- | --- |
+| `waiting` | No completed sample yet. |
+| `ready` | The sample succeeded, including a valid empty selection. |
+| `partial` | At least one target reported an error. Check each target. |
+| `failed` | The provider failed, timed out or returned an invalid sample. |
+| `limit_exceeded` | The sample exceeded 1,000 targets or 128 KiB of encoded state. |
+
+Only `ready` and `partial` can contain targets. The provider is null while waiting or after a failure. New results replace prior state. The backend publishes changes through the state journal. Each sample has a ten-second deadline and the next starts two seconds after completion. Reading state never starts a sample. Use the CLI for frozen selections, comparisons and archival.
