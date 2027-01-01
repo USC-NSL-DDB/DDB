@@ -317,6 +317,9 @@ pub struct Conf {
     pub sudo: bool,
     #[serde(default)]
     pub on_exit: OnExit,
+    /// Explicitly trusted local packages and their callback grants.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugin::host::Package>,
     #[serde(default = "default_auto_shutdown")]
     pub auto_shutdown: bool, // whether to auto shutdown the DDB when all debuggee processes exit.
     #[serde(default = "default_api_svr_port")]
@@ -376,6 +379,7 @@ impl Default for Conf {
         Self {
             sudo: false,
             on_exit: OnExit::default(),
+            plugins: Vec::new(),
             auto_shutdown: true,
             api_server_port: default_vals::DEFAULT_API_SVR_PORT,
             api_server_bind: default_api_server_bind(),

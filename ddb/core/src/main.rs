@@ -59,6 +59,15 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Plugin(arg::PluginCommand::Install {
+            source,
+            sha256,
+            dir,
+        })) => {
+            let path = plugin::host::install(&source, &sha256, &dir)?;
+            println!("{}", path.display());
+            Ok(())
+        }
         Some(Command::Tui(tui)) => {
             let status = launcher_dispatch::dispatch(&tui)?;
             if status != 0 {
@@ -188,7 +197,4 @@ async fn run_backend_inner(
     tracing_guards.shutdown();
 
     run_result?;
-    debug!("Exiting due to {:?}", runtime.shutdown().cause());
-    info!("Bye!");
-    Ok(())
-}
+    debug!("Exiting due to {:?}", runtime.shutdown

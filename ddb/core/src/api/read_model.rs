@@ -30,6 +30,7 @@ pub(crate) struct ApiQueries {
 }
 
 impl ApiQueries {
+    #[cfg(test)]
     pub(crate) fn new(
         model: Arc<RuntimeModel>,
         router: Arc<Router>,
@@ -37,7 +38,19 @@ impl ApiQueries {
         config: Arc<Config>,
         plugin: Arc<dyn FrameworkPlugin>,
     ) -> Result<Arc<Self>> {
-        let providers = plugin.api_extensions(config.as_ref(), Arc::clone(&model));
+        Self::with_installed(Vec::new(), model, router, source_resolver, config, plugin)
+    }
+
+    pub(crate) fn with_installed(
+        installed: Vec<Arc<dyn ddb_api_extension::ExtensionProvider>>,
+        model: Arc<RuntimeModel>,
+        router: Arc<Router>,
+        source_resolver: Arc<SourceResolver>,
+        config: Arc<Config>,
+        plugin: Arc<dyn FrameworkPlugin>,
+    ) -> Result<Arc<Self>> {
+        let mut providers = plugin.api_extensions(config.as_ref(), Arc::clone(&model));
+        providers.extend(installed);
         let extensions = Arc::new(ExtensionRegistry::new(providers, 1024 * 1024)?);
         Ok(Arc::new(Self {
             model,

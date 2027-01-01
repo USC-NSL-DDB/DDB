@@ -787,3 +787,102 @@ fn v2_protojson_is_fail_closed_scope_checked_and_idempotent_end_to_end() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(conflict["code"], "DDB_ERROR_CODE_CONFLICT");
 }
+
+#[test]
+fn installed_package_can_call_back_during_a_public_action() {
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+
+    // Assemble an independent executable from just the public Python SDK.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("probe");
+    let package = concat!(
+        "#!/usr/bin/python3 -I\n",
+        include_str!("../../sdk/plugin-python/ddb_plugin.py"),
+        r#"
+schema = {"type":"object"}
+def inspect(grant, payload):
+    return grant.list_frames(1)
+action = Action("stack","Stack",schema,schema,inspect,("list_frames",))
+serve("lab.probe","1",[
+    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action,)),
+    Provider("lab.probe.info","Info","Build metadata",schema,{"version":1}),
+])
+"#
+    );
+    std::fs::write(&source, package).unwrap();
+    let sha = format!("{:x}", Sha256::digest(package.as_bytes()));
+    let installed = Command::new(env!("CARGO_BIN_EXE_ddb"))
+        .args(["plugin", "install"])
+        .arg(&source)
+        .args(["--sha256", &sha, "--dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let path = String::from_utf8(installed.stdout).unwrap();
+    let config =
+        json!([{"id":"lab.probe","path":path.trim(),"sha256":sha,"services":["list_frames"]}]);
+    let mut ddb =
+        DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
+    ddb.wait_for_sessions_len(1);
+    let read = |method: &str, params: Value| {
+        let (status, data) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerService", method),
+            &params,
+            V2_TEST_READ_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK, "{data:?}");
+        data
+    };
+    let caps = read("GetCapabilities", json!({}));
+    let providers = caps["capabilities"]["extensions"].as_array().unwrap();
+    assert!(providers
+        .iter()
+        .any(|p| p["extensionId"] == "lab.probe.info"));
+    let provider = providers
+        .iter()
+        .find(|p| p["extensionId"] == "lab.probe.read")
+        .unwrap();
+    let action = &provider["actions"][0];
+    let session = read("ListSessions", json!({}))["sessions"][0]["sessionId"].clone();
+    let thread = read(
+        "ListThreads",
+        json!({"target":{"session":{"sessionId":session}}}),
+    )["threads"][0]["threadId"]
+        .clone();
+    let target = json!({"thread":{"threadId":thread}});
+    let execution = read("GetExecutionState", json!({"target":target}));
+    let state = &execution["executionState"];
+    let stop = format!(
+        "{}@{}",
+        state["executionStateId"].as_str().unwrap(),
+        proto_u64(&state["revision"]).unwrap()
+    );
+    let request = json!({
+        "context":{"idempotencyKey":"stack-read"},
+        "extensionId":provider["extensionId"],"actionId":action["id"],"target":target,
+        "payload":{"extensionId":provider["extensionId"],"schemaVersion":provider["version"],
+        "schemaUri":action["requestSchemaUri"],"mediaType":"application/json",
+        "payloadJson":json!({"stop":stop}).to_string()}
+    });
+    let method = rpc("DebuggerControlService", "InvokeExtensionAction");
+    let (status, _) = ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, admission) =
+        ddb.api_post_json_with_bearer(&method, &request, V2_TEST_CONTROL_TOKEN);
+    assert!(status.is_success(), "{admission}");
+    let op = wait_for_terminal_operation(
+        &ddb,
+        admission["operation"]["operationId"].as_str().unwrap(),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(op["state"], "OPERATION_STATE_COMPLETED", "{op}");
+    let payload = &op["result"]["extensionAction"]["payload"];
+    assert_eq!(payload["schemaUri"], action["responseSchemaUri"]);
+    let page: Value = serde_json::from_str(payload["payloadJson"].as_str().unwrap()).unwrap();
+    assert_eq!(page["thread"], thread);
+    assert_eq!(page["session"], session);
+    assert_eq!(page["stop"], stop);
+    assert_eq!(page["frames"].as_array().unwrap().len(), 1);
+}

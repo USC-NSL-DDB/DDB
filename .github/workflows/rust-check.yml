@@ -132,6 +132,9 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 -m pip wheel . --no-deps --wheel-dir /tmp/ddb-python-sdk-wheel
 
+      - name: Test the standalone Python plugin SDK
+        run: python3 -B -m unittest discover -s ddb/sdk/plugin-python -v
+
       - name: Install locked API validation dependencies
         working-directory: ddb
         run: ./tools/ensure-api-docs-tools.sh
