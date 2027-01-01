@@ -1,13 +1,6 @@
 //! A plugin has one isolated duplex stream and one active call at a time.
 //! No host lock is held during I/O or when awaiting a debugger callback.
-use std::{
-    process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
-};
+use std::{process::Stdio, sync::Mutex, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use ddb_api_extension::{InvocationServices, ProviderError, ProviderErrorKind};
@@ -33,14 +26,14 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Worker {
     child: Child,
     group: Option<Pid>,
-    alive: Arc<AtomicBool>,
+    alive: watch::Sender<bool>,
     _directory: tempfile::TempDir,
 }
 
 impl Worker {
     fn retire(&mut self) {
-        self.alive.store(false, Ordering::Release);
         if let Some(group) = self.group.take() {
+            self.alive.send_replace(false);
             let _ = killpg(group, Signal::SIGKILL);
         }
     }
@@ -104,7 +97,7 @@ enum Reply {
 
 pub(super) struct Connection {
     epoch: String,
-    alive: Arc<AtomicBool>,
+    alive: watch::Receiver<bool>,
     idle: Mutex<Option<Pipes>>,
 }
 
@@ -145,11 +138,11 @@ impl Connection {
             output: BufReader::new(child.stdout.take().context("plugin stdout")?),
             _lifetime: lifetime,
         };
-        let alive = Arc::new(AtomicBool::new(true));
+        let (liveness, alive) = watch::channel(true);
         let mut worker = Worker {
             group: Some(Pid::from_raw(child.id().context("plugin pid")? as i32)),
             child,
-            alive: alive.clone(),
+            alive: liveness,
             _directory: dir,
         };
         tokio::spawn(async move {
@@ -189,7 +182,7 @@ impl Connection {
     }
 
     pub(super) fn available(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        *self.alive.borrow()
     }
 
     pub(super) async fn invoke(
@@ -209,11 +202,16 @@ impl Connection {
         let call = Uuid::new_v4().to_string();
         let message = json!({"type":"invoke","epoch":self.epoch,"call":call,
             "provider":provider,"action":action,"payload":payload});
-        let result = timeout(
-            DEADLINE,
-            self.exchange(&mut pipes, message, &call, frames, services),
-        )
-        .await;
+        // A callback can be blocked in the debugger with neither pipe
+        // active. Revoke its read lease as soon as the peer goes away.
+        let mut alive = self.alive.clone();
+        let result = tokio::select! {
+            biased;
+            _ = alive.wait_for(|running| !*running) => return Err(unavailable()),
+            result = timeout(DEADLINE, self.exchange(
+                &mut pipes, message, &call, frames, services,
+            )) => result,
+        };
         match result {
             Ok(Ok(value)) => {
                 self.idle.lock().unwrap().replace(pipes);
@@ -234,6 +232,7 @@ impl Connection {
         services: &dyn InvocationServices,
     ) -> Result<Option<Value>> {
         pipes.send(message).await?;
+        let mut read_failed = false;
         loop {
             let reply: Reply = pipes.receive().await?;
             let (epoch, call) = match &reply {
@@ -251,10 +250,20 @@ impl Connection {
                         bail!("plugin callback outside grant");
                     }
                     frames = false;
-                    let value = services.list_frames(limit).await?;
-                    pipes.send(json!({"type":"frames","epoch":self.epoch,"call":expected,"value":value})).await?;
+                    let reply = match services.list_frames(limit).await {
+                        Ok(value) => {
+                            json!({"type":"frames","epoch":self.epoch,"call":expected,"value":value})
+                        }
+                        Err(_) => {
+                            // A stale debugger stop is local to this call. Keep
+                            // the stream synchronized and reject any result.
+                            read_failed = true;
+                            json!({"type":"frames_error","epoch":self.epoch,"call":expected})
+                        }
+                    };
+                    pipes.send(reply).await?;
                 }
-                Reply::Result { value, .. } => return Ok(Some(value)),
+                Reply::Result { value, .. } => return Ok((!read_failed).then_some(value)),
                 Reply::Error { .. } => return Ok(None),
             }
         }

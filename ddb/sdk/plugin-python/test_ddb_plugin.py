@@ -55,6 +55,15 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(output[1 + 2*i], dict(type="list_frames", epoch="e", call=call, limit=3))
             self.assertEqual(output[2 + 2*i], dict(type="result", epoch="e", call=call, value=FRAMES["value"]))
 
+    def test_frame_failure_only_ends_the_current_call(self):
+        output = exchange(
+            [provider(lambda grant, args: grant.list_frames(3))], HELLO, CALL,
+            dict(type="frames_error", epoch="e", call="c"),
+            dict(CALL, call="d"), dict(FRAMES, call="d"),
+        )
+        self.assertEqual(output[2], dict(type="error", epoch="e", call="c"))
+        self.assertEqual(output[4], dict(type="result", epoch="e", call="d", value=FRAMES["value"]))
+
     def test_incompatible_handshakes_and_missing_permission(self):
         for changes in (dict(versions=[2]), dict(versions=[True]), dict(epoch=""),
                         dict(type="invoke"), dict(services=[]), dict(max_bytes=0),

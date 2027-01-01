@@ -51,6 +51,9 @@ for line in sys.stdin:
     send(**request)
     page = json.loads(input())
     assert page["call"] == call and page["epoch"] == epoch
+    if page["type"] == "frames_error":
+        send(type="error",call=call,epoch=epoch)
+        continue
     if mode == "duplicate":
         send(**request)
         continue
@@ -214,4 +217,46 @@ async fn reject_tampered_incompatible_or_unauthorized_installations() {
     let duplicate = package(&path, &PEER.replace("example.probe.info", PROVIDER));
     let providers = load(&[duplicate], &shutdown).await.unwrap();
     assert!(ExtensionRegistry::new(providers, 65536).is_err());
+}
+
+#[tokio::test]
+async fn debugger_read_failure_does_not_disable_other_actions() {
+    let shutdown = ShutdownCtrl::new();
+    let api = registry(&shutdown).await;
+    assert!(api
+        .invoke_with_services(request("normal"), 65536, &NoCallbacks)
+        .await
+        .is_err());
+    api.invoke(request("ping"), 65536).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_drops_an_outstanding_callback_before_the_exchange_deadline() {
+    use crate::shutdown::ShutdownCause;
+
+    struct Blocked(tokio::sync::Notify);
+    #[async_trait]
+    impl InvocationServices for Blocked {
+        async fn list_frames(&self, _: u32) -> Result<Value, ProviderError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let shutdown = ShutdownCtrl::new();
+    let api = registry(&shutdown).await;
+    let reads = Blocked(tokio::sync::Notify::new());
+    let mut call = Box::pin(api.invoke_with_services(request("normal"), 65536, &reads));
+    tokio::select! {
+        _ = reads.0.notified() => {},
+        result = &mut call => panic!("expected a blocked callback: {result:?}"),
+    }
+    shutdown.trigger_once(ShutdownCause::UserExit);
+    let result = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(InvocationError::Provider(ProviderErrorKind::Unavailable))
+    ));
 }
