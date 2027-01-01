@@ -321,6 +321,8 @@ pub struct Conf {
     pub sudo: bool,
     #[serde(default)]
     pub on_exit: OnExit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<crate::barrier::Coordination>,
     /// Explicitly trusted local packages and their callback grants.
     #[serde(default)]
     pub plugins: Vec<crate::plugin::host::Package>,
@@ -384,6 +386,7 @@ impl Default for Conf {
             sudo: false,
             on_exit: OnExit::default(),
             plugins: Vec::new(),
+            coordination: None,
             auto_shutdown: true,
             api_server_port: default_vals::DEFAULT_API_SVR_PORT,
             api_server_bind: default_api_server_bind(),

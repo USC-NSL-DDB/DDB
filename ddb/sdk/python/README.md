@@ -40,3 +40,11 @@ from the Rust workspace with:
 ```bash
 cargo run -p ddb-api-codegen -- generate
 ```
+
+## Coordinate application tasks
+
+Use `from ddb_api.barrier import Coordinator` to connect to a backend with
+`Coordinator.connect(path)` or start a managed `ddb serve` with `Coordinator(endpoints, token)`. A task provider in each worker exposes checkpoints. The owner
+can arm a fixed set of attempts, wait for quorum, inspect and release individual
+stops, or cancel outstanding work. See the
+[barrier protocol and Python example](https://github.com/USC-NSL-DDB/DDB/blob/refactor/backend-coordination/ddb/docs/api/barriers.md).
