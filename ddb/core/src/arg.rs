@@ -40,6 +40,8 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Coordinate guarded, task-scoped checkpoints over a private command pipe.
+    Barrier(crate::barrier::Options),
     /// Follow an execution context through recorded or live relationships.
     Follow(crate::observe::events::follow::Options),
     /// Stream attributed execution events and capture matching target state.

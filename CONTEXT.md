@@ -31,3 +31,19 @@ One lifetime of an event source's sequence and context identifiers.
 **Capture**
 
 A detached record of an observation and the exact target instance it describes.
+
+**Checkpoint**
+
+A named point at which an application task can report state and wait for a decision before it proceeds.
+
+**Barrier**
+
+An owner's bounded rendezvous for a frozen set of target instances and execution contexts at one checkpoint. Only distinct tasks held at that checkpoint count toward its quorum.
+
+**Arrival**
+
+Evidence that a participant is parked, including an identity for that specific stop. An interrupt acknowledgment cannot establish an arrival.
+
+**Release**
+
+Permission for one owned arrival to proceed. Cancellation aborts a parked task's protected action.

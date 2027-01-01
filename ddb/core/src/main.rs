@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod arg;
+mod barrier;
 mod cmd_flow;
 mod common;
 mod connection;
@@ -60,6 +61,13 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Barrier(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "barrier does not take a configuration path"
+            );
+            barrier::run(options).await
+        }
         Some(Command::Follow(options)) => {
             anyhow::ensure!(
                 args.config.is_none(),
