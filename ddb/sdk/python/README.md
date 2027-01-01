@@ -73,3 +73,30 @@ error on that target and discards its partial values. A successful comparison
 is best effort because each session is inspected independently. Use
 `--samples 2 --interval-ms 500` to repeat or increase `--timeout-ms` for
 slow remote sessions.
+
+### Bind a watch sample to an application attempt
+
+With a DDB build containing `events` and `follow`, keep the environment
+above and supply one more trusted expression identifying the current
+attempt. Use a unique ID per attempt across all sampled sessions.
+
+```bash
+export DDB_CONTEXT_WATCH=attempt_id
+ddb events --provider ./sdk/python/examples/native_observations.py --json > stops.ndjson
+read -r server session thread stop < <(python3 -c '
+import json
+b = json.loads(open("stops.ndjson").readline())["event"]["binding"]
+print(b["server"], b["session"], b["thread"], b["stop"])')
+ddb follow --from stops.ndjson --at "$server" "$session" "$thread" "$stop"
+```
+
+The provider samples once and emits one `native.watch` event per session
+in a fresh epoch. It checks the context expression like every other watch.
+Use a decimal integer or a short string. For a C character array, try
+`DDB_CONTEXT_WATCH='(char *)attempt_name'` so GDB prints the string.
+If any session lacks a usable context or stable stop, the request fails.
+Run `ddb observe` first to inspect per-session watch errors.
+
+The stop combines the execution state ID with its revision. Resuming the
+same thread and stopping again produces a distinct binding. A recorded
+binding identifies historical evidence and grants no execution control.
