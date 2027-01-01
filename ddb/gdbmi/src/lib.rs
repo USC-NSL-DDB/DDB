@@ -1016,8 +1016,15 @@ mod tests {
     async fn test_break() -> Result {
         let subject = fixture()?;
 
+        // GDB 17 rejects lines without machine code instead of moving to
+        // the next executable statement. Target the message initializer.
+        let line = include_str!("../samples/hello_world/src/main.rs")
+            .lines()
+            .position(|source| source.contains("msg: \"Hello world!\""))
+            .expect("sample must initialize the message") as u32
+            + 1;
         let bp = subject
-            .break_insert(LineSpec::line(hello_world_source(), 13))
+            .break_insert(LineSpec::line(hello_world_source(), line))
             .await?;
         assert_eq!(1, bp.number);
         assert!(bp
@@ -1025,7 +1032,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .ends_with("gdbmi/samples/hello_world/src/main.rs"));
-        assert_eq!(17, bp.line.unwrap());
+        assert_eq!(line, bp.line.unwrap());
         assert_eq!(0, bp.times);
 
         subject.break_disable(iter::once(&bp)).await?;

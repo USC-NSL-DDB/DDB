@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    fmt,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use crate::debugger::protocol::{Dict, Value};
 use anyhow::{anyhow, bail, Context, Result};
@@ -251,7 +246,7 @@ impl DistributedBacktraceService {
             )
             .await
             .with_context(|| format!("Failed to interrupt session {}", session_id))?;
-        wait_for_all_threads_stopped(&transaction).await?;
+        transaction.wait_for_all_threads_stopped().await?;
 
         let switch = self
             .executor
@@ -315,19 +310,6 @@ impl fmt::Debug for DistributedBacktraceService {
         formatter
             .debug_struct("DistributedBacktraceService")
             .finish()
-    }
-}
-
-async fn wait_for_all_threads_stopped(transaction: &SessionTransaction) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        if transaction.all_threads_stopped().await == Some(true) {
-            return Ok(());
-        }
-        if Instant::now() > deadline {
-            bail!("timed out waiting for interrupt before context switch");
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
