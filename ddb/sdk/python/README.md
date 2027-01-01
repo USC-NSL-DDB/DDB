@@ -41,6 +41,14 @@ from the Rust workspace with:
 cargo run -p ddb-api-codegen -- generate
 ```
 
+## Coordinate application tasks
+
+Use `from ddb_api.barrier import Coordinator` to start a private `ddb barrier`
+subprocess. A task provider in each worker exposes checkpoints. The owner
+can arm a fixed set of attempts, wait for quorum, inspect and release individual
+stops, or cancel outstanding work. See the
+[barrier protocol and Python example](https://github.com/USC-NSL-DDB/DDB/blob/feat/cooperative-barriers/ddb/docs/api/barriers.md).
+
 ## Compare live native workers
 
 Start a backend with `ddb serve ./debug.yaml` and configure a [CONTROL

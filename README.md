@@ -52,6 +52,9 @@ execution events. [Event rules](ddb/docs/api/events.md) can capture
 the same process on a warning. Use `ddb follow --from events.ndjson --context ID`
 to navigate from an attempt to its recorded handler.
 
+Use [task barriers](ddb/docs/api/barriers.md) to arm cooperating workers before
+dispatch, inspect their decisions and release one exact task at a time.
+
 ## Backend ownership modes
 
 Use managed mode for ordinary local and distributed debugging:
