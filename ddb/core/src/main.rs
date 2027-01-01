@@ -197,4 +197,7 @@ async fn run_backend_inner(
     tracing_guards.shutdown();
 
     run_result?;
-    debug!("Exiting due to {:?}", runtime.shutdown
+    debug!("Exiting due to {:?}", runtime.shutdown().cause());
+    info!("Bye!");
+    Ok(())
+}
