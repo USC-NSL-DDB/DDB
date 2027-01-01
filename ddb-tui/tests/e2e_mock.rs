@@ -160,7 +160,9 @@ impl Drop for GreeterDiscoveryFile {
 #[test]
 #[ignore = "requires DDB_GREETER_WORKSPACE, instrumented greeters, GDB, libstdc++ printers, ddb_runapp and Mosquitto"]
 fn greeter_auto_attach_single_config_managed_terminal_workflow() {
-    let _guard = REAL_DEBUGGER_LOCK.lock().unwrap();
+    let _guard = REAL_DEBUGGER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let discovery = GreeterDiscoveryFile::claim();
     let workspace = PathBuf::from(
         std::env::var_os("DDB_GREETER_WORKSPACE").expect("set DDB_GREETER_WORKSPACE"),
@@ -367,7 +369,9 @@ enum GreeterWorkflow {
 }
 
 fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
-    let _guard = REAL_DEBUGGER_LOCK.lock().unwrap();
+    let _guard = REAL_DEBUGGER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let workspace = PathBuf::from(
         std::env::var_os("DDB_GREETER_WORKSPACE").expect("set DDB_GREETER_WORKSPACE"),
     );
@@ -376,26 +380,32 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     let reserved = TcpListener::bind(("127.0.0.1", broker_port))
         .expect("discovery port is occupied; do not disturb an existing broker");
     let directory = tempfile::tempdir().unwrap();
-    let broker_config = directory.path().join("mosquitto.conf");
-    fs::write(
-        &broker_config,
-        format!("listener {broker_port} 127.0.0.1\nallow_anonymous true\npersistence false\n"),
-    )
-    .unwrap();
+    // Mosquitto 2.x defaults to a local-only listener with -p. This avoids
+    // asking a confined broker to open a config in the test's temp directory.
     drop(reserved);
     let mut broker = OwnedBrokerProcess(
         Command::new("mosquitto")
-            .arg("-c")
-            .arg(&broker_config)
+            .arg("-p")
+            .arg(broker_port.to_string())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let deadline = Instant::now() + TIMEOUT;
-    while std::net::TcpStream::connect(("127.0.0.1", broker_port)).is_err() {
-        assert!(broker.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline, "broker did not start");
+    loop {
+        if let Some(status) = broker.0.try_wait().unwrap() {
+            let stderr = std::io::read_to_string(broker.0.stderr.take().unwrap()).unwrap();
+            panic!("Mosquitto exited before listening on port {broker_port} ({status}):\n{stderr}");
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", broker_port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Mosquitto did not listen on port {broker_port}"
+        );
         thread::sleep(POLL);
     }
     let port = reserve_port();

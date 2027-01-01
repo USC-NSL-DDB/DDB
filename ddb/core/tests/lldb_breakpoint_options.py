@@ -1,5 +1,6 @@
 """Exercise LLDB bridge option handling without requiring an LLDB installation."""
 import importlib.util
+import io
 from pathlib import Path
 import sys
 import types
@@ -148,6 +149,8 @@ class ProcessMonitorTest(unittest.TestCase):
             eStateRunning=6,
             eStateStepping=7,
             eStateCrashed=8,
+            eStateDetached=9,
+            eStateExited=10,
             eStateSuspended=11,
             create=True,
         )
@@ -165,6 +168,43 @@ class ProcessMonitorTest(unittest.TestCase):
         self.thread.IsValid.return_value = False
         self.process.GetSelectedThread.return_value = self.thread
         self.process.GetThreadAtIndex.return_value = self.thread
+
+    def test_kill_reply_precedes_session_exit(self):
+        api = bridge_module.lldb.SBProcess
+        api.EventIsProcessEvent.return_value = True
+        api.GetProcessFromEvent.return_value = self.process
+        api.GetRestartedFromEvent.return_value = False
+        api.GetStateFromEvent.return_value = 10
+        self.process.GetExitStatus.return_value = 9
+        self.process.GetUnixSignals.return_value.GetSignalNumberFromName.return_value = 9
+        self.process.Kill.return_value.Fail.return_value = False
+        self.monitor.listener.GetNextEvent.side_effect = [False, True, False, False]
+        bridge = bridge_module.Bridge(Mock(), "a" * 32)
+        bridge.monitor = self.monitor
+        bridge.emitter = self.emitter
+        bridge._process = Mock(return_value=self.process)
+        request = '{"id":7,"command":"-exec-signal SIGKILL"}\n'
+        with patch.object(sys, "stdin", io.StringIO(request)):
+            bridge.serve()
+        self.process.Kill.assert_called_once()
+        calls = self.emitter.mock_calls
+        reply = calls.index(unittest.mock.call.result(7, "done", {}))
+        exit_event = calls.index(unittest.mock.call.event(
+            "stopped", {"reason": "exited", "stopped-threads": "all"}
+        ))
+        self.assertLess(reply, exit_event)
+
+    def test_rejected_kill_reports_the_native_error(self):
+        bridge = bridge_module.Bridge(Mock(), "a" * 32)
+        bridge.monitor = self.monitor
+        bridge.emitter = self.emitter
+        bridge._process = Mock(return_value=self.process)
+        self.process.Kill.return_value.Fail.return_value = True
+        self.process.Kill.return_value.GetCString.return_value = "kill rejected"
+        self.monitor.listener.GetNextEvent.return_value = False
+        with patch.object(sys, "stdin", io.StringIO('{"id":7,"command":"-exec-signal 9"}\n')):
+            bridge.serve()
+        self.emitter.result.assert_called_once_with(7, "error", {"msg": "kill rejected"})
 
     def test_launch_snapshot_waits_for_an_inspectable_stop(self):
         self.monitor.snapshot(self.process)
