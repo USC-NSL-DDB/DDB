@@ -5,7 +5,11 @@
 //! is isolated per provider, and action requests/results are bounded and
 //! checked before they cross the provider boundary.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use ddb_api_types::v2::{
@@ -102,6 +106,14 @@ pub enum ProviderErrorKind {
     Failed,
 }
 
+/// Host-authorized reads bound to a single action, thread and stop.
+/// Providers cannot supply a different target or obtain a debugger handle.
+#[async_trait]
+pub trait InvocationServices: Send + Sync {
+    /// Return a detached stack snapshot. The requested limit must be 1..=32.
+    async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError>;
+}
+
 /// Implemented by framework integrations or independent extension crates.
 /// Providers never receive bearer credentials or transport objects.
 #[async_trait]
@@ -112,6 +124,20 @@ pub trait ExtensionProvider: Send + Sync + fmt::Debug {
 
     fn state(&self) -> Result<Vec<ExtensionPayload>, ProviderError> {
         Ok(Vec::new())
+    }
+
+    /// Sampled at registration. These actions require explicit read access
+    /// and an expected stop in the request, even when no read is performed.
+    fn requires_stopped_thread(&self, _action_id: &str) -> bool {
+        false
+    }
+
+    async fn invoke_with_services(
+        &self,
+        invocation: ExtensionInvocation,
+        _services: &dyn InvocationServices,
+    ) -> Result<ExtensionPayload, ProviderError> {
+        self.invoke(invocation).await
     }
 
     async fn invoke(
@@ -175,6 +201,7 @@ struct RegisteredExtension {
     descriptor: ExtensionDescriptor,
     provider: Arc<dyn ExtensionProvider>,
     schemas: BTreeMap<String, ExtensionSchema>,
+    stopped_actions: BTreeSet<String>,
 }
 
 /// Immutable descriptor/schema registry with bounded dynamic dispatch.
@@ -245,12 +272,19 @@ impl ExtensionRegistry {
                 }
             }
             validate_declared_schemas(&descriptor, &registered_schemas)?;
+            let stopped_actions = descriptor
+                .actions
+                .iter()
+                .filter(|action| provider.requires_stopped_thread(&action.id))
+                .map(|action| action.id.clone())
+                .collect();
             entries.insert(
                 extension_id,
                 RegisteredExtension {
                     descriptor,
                     provider,
                     schemas: registered_schemas,
+                    stopped_actions,
                 },
             );
         }
@@ -354,10 +388,35 @@ impl ExtensionRegistry {
         .map_err(InvocationError::InvalidPayload)
     }
 
+    pub fn requires_stopped_thread(&self, extension_id: &str, action_id: &str) -> bool {
+        self.entries
+            .get(extension_id)
+            .is_some_and(|entry| entry.stopped_actions.contains(action_id))
+    }
+
     pub async fn invoke(
         &self,
         invocation: ExtensionInvocation,
         max_result_bytes: usize,
+    ) -> Result<ExtensionPayload, InvocationError> {
+        self.dispatch(invocation, max_result_bytes, None).await
+    }
+
+    pub async fn invoke_with_services(
+        &self,
+        invocation: ExtensionInvocation,
+        max_result_bytes: usize,
+        services: &dyn InvocationServices,
+    ) -> Result<ExtensionPayload, InvocationError> {
+        self.dispatch(invocation, max_result_bytes, Some(services))
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        invocation: ExtensionInvocation,
+        max_result_bytes: usize,
+        services: Option<&dyn InvocationServices>,
     ) -> Result<ExtensionPayload, InvocationError> {
         self.validate_invocation(&invocation)?;
         let entry = self
@@ -370,11 +429,17 @@ impl ExtensionRegistry {
             .iter()
             .find(|action| action.id == invocation.action_id)
             .expect("validated action must remain registered");
-        let result = entry
-            .provider
-            .invoke(invocation)
-            .await
-            .map_err(|error| InvocationError::Provider(error.kind))?;
+        let result = if entry.stopped_actions.contains(&action.id) {
+            let services =
+                services.ok_or(InvocationError::Provider(ProviderErrorKind::Unavailable))?;
+            entry
+                .provider
+                .invoke_with_services(invocation, services)
+                .await
+        } else {
+            entry.provider.invoke(invocation).await
+        }
+        .map_err(|error| InvocationError::Provider(error.kind))?;
         validate_payload(
             &entry.descriptor.extension_id,
             &entry.descriptor.version,
@@ -883,6 +948,7 @@ mod tests {
     #[derive(Debug)]
     struct ExampleProvider {
         fail_state: bool,
+        inspect: bool,
         invocations: Mutex<usize>,
     }
 
@@ -890,6 +956,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 fail_state: false,
+                inspect: false,
                 invocations: Mutex::new(0),
             }
         }
@@ -953,6 +1020,10 @@ mod tests {
                 return Err(ProviderError::new(ProviderErrorKind::Failed, "private"));
             }
             Ok(vec![payload(ROOT_URI, r#"{"panels":[]}"#)])
+        }
+
+        fn requires_stopped_thread(&self, action_id: &str) -> bool {
+            self.inspect && action_id == "rebalance"
         }
 
         async fn invoke(
@@ -1027,7 +1098,7 @@ mod tests {
     fn isolates_provider_state_failure() {
         let provider = ExampleProvider {
             fail_state: true,
-            invocations: Mutex::new(0),
+            ..ExampleProvider::new()
         };
         let registry = ExtensionRegistry::new(vec![Arc::new(provider)], 4096).unwrap();
         let collection = registry.collect_states();
@@ -1036,6 +1107,35 @@ mod tests {
             collection.failures[0].kind,
             ExtensionStateFailureKind::ProviderFailed
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_action_cannot_fall_back_to_unscoped_dispatch() {
+        struct Services;
+        #[async_trait]
+        impl InvocationServices for Services {
+            async fn list_frames(&self, _: u32) -> Result<Value, ProviderError> {
+                unreachable!("the default invocation does not request frames")
+            }
+        }
+
+        let provider = Arc::new(ExampleProvider {
+            inspect: true,
+            ..ExampleProvider::new()
+        });
+        let registry = ExtensionRegistry::new(vec![provider.clone()], 4096).unwrap();
+        assert!(registry.requires_stopped_thread("org.example.workers", "rebalance"));
+        assert!(!registry.requires_stopped_thread("org.example.workers", "other"));
+        assert!(matches!(
+            registry.invoke(invocation(), 4096).await,
+            Err(InvocationError::Provider(ProviderErrorKind::Unavailable))
+        ));
+        assert_eq!(*provider.invocations.lock().unwrap(), 0);
+        registry
+            .invoke_with_services(invocation(), 4096, &Services)
+            .await
+            .unwrap();
+        assert_eq!(*provider.invocations.lock().unwrap(), 1);
     }
 
     #[tokio::test]
