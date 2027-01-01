@@ -4,7 +4,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
+    time::Duration,
 };
+
+use anyhow::{bail, Context};
+use tokio::sync::broadcast::error::RecvError;
 
 use crate::cmd_flow::{router::Router, session_runtime::SessionLease};
 use crate::state::{RuntimeModel, SessionSnapshot, ThreadContext};
@@ -52,8 +56,28 @@ impl SessionTransaction {
             .await
     }
 
-    pub(crate) async fn all_threads_stopped(&self) -> Option<bool> {
-        self.model.all_threads_stopped(self.primary_sid).await
+    /// An interrupt reply acknowledges the request. The native stop may arrive later.
+    pub(crate) async fn wait_for_all_threads_stopped(&self) -> anyhow::Result<()> {
+        let sid = self.primary_sid;
+        // Subscribe before checking state so the stop cannot be lost between them.
+        let mut changes = self.model.subscribe_changes();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match self.model.all_threads_stopped(sid).await {
+                    Some(true) if !self.model.global_thread_ids_for_session(sid).is_empty() => {
+                        return Ok(())
+                    }
+                    None => bail!("session {sid} disappeared during interrupt"),
+                    _ => {}
+                }
+                // A lagged receiver can still recheck the current state.
+                if matches!(changes.recv().await, Err(RecvError::Closed)) {
+                    bail!("session {sid} stopped reporting state during interrupt");
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for debugger stop after interrupt")?
     }
 }
 
