@@ -412,6 +412,7 @@ pub(crate) struct DdbApplicationService {
     pub(super) pages: PageCodec,
     pub(super) sources: Arc<super::sources::SourceStore>,
     pub(super) operations: OperationStore,
+    pub(super) extension_events: Mutex<()>,
     pub(super) journal: StateJournal,
     pub(super) output: Arc<OutputHub>,
     pub(super) stop_policies: super::stop_policies::StopPolicies,
@@ -466,6 +467,7 @@ impl DdbApplicationService {
             variable_objects: super::variable_objects::VariableObjects::new(),
             pages: PageCodec::new(DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
             operations: OperationStore::new(&server_instance_id, operation_config),
+            extension_events: Mutex::new(()),
             journal: StateJournal::new(&server_instance_id, journal_config),
             output,
             stop_policies,
@@ -2403,7 +2405,8 @@ impl DdbApplicationService {
             OperationKind::DistributedBacktrace,
             OperationKind::Shutdown,
         ];
-        if self.queries.extension_registry().has_actions() {
+        let registry = self.queries.extension_registry();
+        if registry.has_actions() {
             supported_operations.push(OperationKind::ExtensionAction);
         }
         let mut capabilities = self.projection().capabilities(
@@ -2443,6 +2446,16 @@ impl DdbApplicationService {
             self.api_config.authentication_mode.clone(),
             0,
         );
+        if capabilities.extensions.iter().any(|extension| {
+            extension
+                .actions
+                .iter()
+                .any(|action| registry.requires_stopped_thread(&extension.extension_id, &action.id))
+        }) {
+            capabilities
+                .cancellable_operation_kinds
+                .push(OperationKind::ExtensionAction as i32);
+        }
         let metadata = self.resources.observe_versioned(
             ResourceIdKind::Capabilities,
             "current",
@@ -2726,6 +2739,7 @@ fn collect_command_group_ids(target: &CommandTarget, groups: &mut HashSet<u64>) 
 #[cfg(test)]
 mod tests {
     include!("execution_guard_tests.rs");
+    include!("extension_inspection_tests.rs");
     include!("stop_policy_tests.rs");
     use std::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},

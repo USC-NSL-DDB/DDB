@@ -155,6 +155,14 @@ impl Drop for AutomationLease {
     }
 }
 
+/// Revokes queued writes at the dispatch boundary if the owning future is
+/// cancelled while the command is still waiting in the session actor.
+pub(super) fn leased_guard(inner: Arc<dyn DispatchGuard>) -> (Arc<dyn DispatchGuard>, impl Drop) {
+    let active = Arc::new(Mutex::new(true));
+    let lease = AutomationLease(active.clone());
+    (Arc::new(ActiveGuard { inner, active }), lease)
+}
+
 #[async_trait::async_trait]
 impl DispatchGuard for ActiveGuard {
     async fn prepare_prerequisite(&self) -> anyhow::Result<Box<dyn DispatchPermit>> {
@@ -391,40 +399,82 @@ impl DispatchGuard for PeerPauseGuard {
     }
 }
 
-struct LogpointReadGuard {
-    model: Arc<RuntimeModel>,
-    epoch: Arc<ExecutionControl>,
-    stop: Stop,
+#[derive(Clone)]
+pub(super) enum ReadScope {
+    Logpoint(Arc<ExecutionControl>, u64),
+    Operation(Arc<super::operation_store::OperationControl>),
 }
 
-impl std::fmt::Debug for LogpointReadGuard {
+impl ReadScope {
+    fn admit<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::Logpoint(epoch, expected) => epoch.admit(*expected, f),
+            Self::Operation(control) => control.while_active(f),
+        }
+    }
+}
+
+struct ReadPermit {
+    scope: ReadScope,
+    native: crate::state::ExecutionDispatchPermit,
+}
+
+impl DispatchPermit for ReadPermit {
+    fn dispatch(
+        &mut self,
+        validate: &mut dyn FnMut() -> anyhow::Result<()>,
+        action: &mut dyn FnMut() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.scope
+            .admit(|| self.native.dispatch(validate, action))
+            .ok_or(StaleExecution)?
+    }
+}
+
+struct StopReadGuard {
+    model: Arc<RuntimeModel>,
+    thread: GlobalThreadId,
+    stop_revision: u64,
+    execution_revision: u64,
+    scope: ReadScope,
+}
+
+impl DdbApplicationService {
+    pub(super) fn stop_read_guard(
+        &self,
+        thread: &ThreadView,
+        scope: ReadScope,
+    ) -> Arc<dyn DispatchGuard> {
+        Arc::new(StopReadGuard {
+            model: self.queries.model().clone(),
+            thread: GlobalThreadId::new(thread.global_id),
+            stop_revision: thread.stop_revision,
+            execution_revision: thread.execution_revision,
+            scope,
+        })
+    }
+}
+
+impl std::fmt::Debug for StopReadGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LogpointReadGuard")
-            .field("thread", &self.stop.thread.global_id)
+        f.debug_struct("StopReadGuard")
+            .field("thread", &self.thread)
             .finish()
     }
 }
 
 #[async_trait::async_trait]
-impl DispatchGuard for LogpointReadGuard {
+impl DispatchGuard for StopReadGuard {
     async fn prepare(&self) -> anyhow::Result<Box<dyn DispatchPermit>> {
         let native = self
             .model
-            .prepare_stop_read(
-                GlobalThreadId::new(self.stop.thread.global_id),
-                self.stop.thread.stop_revision,
-                self.stop.thread.execution_revision,
-            )
+            .prepare_stop_read(self.thread, self.stop_revision, self.execution_revision)
             .await
             .ok_or(StaleExecution)?;
-        if self.epoch.current() != self.stop.epoch {
-            return Err(StaleExecution.into());
-        }
-        Ok(Box::new(PolicyPermit {
-            native: Box::new(native),
-            epoch: self.epoch.clone(),
-            expected: self.stop.epoch,
-            output: None,
+        self.scope.admit(|| ()).ok_or(StaleExecution)?;
+        Ok(Box::new(ReadPermit {
+            native,
+            scope: self.scope.clone(),
         }))
     }
     async fn check(&self) -> anyhow::Result<()> {
@@ -1014,12 +1064,7 @@ impl DdbApplicationService {
             CommandTarget::Session(id) => self.session_target(*id)?,
             _ => return Err(anyhow!("automatic commands require a concrete target")),
         };
-        let active = Arc::new(Mutex::new(true));
-        let _lease = AutomationLease(active.clone());
-        let guard = Arc::new(ActiveGuard {
-            inner: guard,
-            active,
-        });
+        let (guard, _lease) = leased_guard(guard);
         let context = v2::RequestContext {
             idempotency_key: Some(format!(
                 "policy-{}-{}-{}-{session}-{suffix}",
@@ -1079,16 +1124,8 @@ impl DdbApplicationService {
 
     async fn run_logpoint(self: &Arc<Self>, stop: &Stop, message: &str) -> anyhow::Result<()> {
         let template = Template::parse(message).map_err(anyhow::Error::msg)?;
-        let active = Arc::new(Mutex::new(true));
-        let _lease = AutomationLease(active.clone());
-        let read_guard: Arc<dyn DispatchGuard> = Arc::new(ActiveGuard {
-            inner: Arc::new(LogpointReadGuard {
-                model: self.queries.model().clone(),
-                epoch: self.stop_policies.epoch.clone(),
-                stop: stop.clone(),
-            }),
-            active,
-        });
+        let scope = ReadScope::Logpoint(self.stop_policies.epoch.clone(), stop.epoch);
+        let (read_guard, _lease) = leased_guard(self.stop_read_guard(&stop.thread, scope));
         read_guard.check().await?;
         let frame = if template
             .parts
