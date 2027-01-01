@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "required": ["status", "provider", "targets"],
+  "properties": {
+    "status": {"enum": ["waiting", "ready", "partial", "failed", "limit_exceeded"]},
+    "provider": {"type": ["string", "null"]},
+    "targets": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "required": ["provider", "id", "name", "attributes", "values"],
+        "properties": {
+          "provider": {"type": "string"},
+          "id": {"type": "string"},
+          "name": {"type": "string"},
+          "attributes": {"type": "object", "additionalProperties": {"type": "string"}},
+          "values": {"type": "object"},
+          "coordinate": {"type": "string"},
+          "error": {"type": "string"}
+        }
+      }
+    }
+  }
+}
