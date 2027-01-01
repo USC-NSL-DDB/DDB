@@ -657,8 +657,10 @@ class Bridge(object):
                 token = int(request["id"])
                 command = request["command"]
                 thread_id = request.get("thread_id")
+                self._reply_before_poll = False
                 message, payload = self.execute(command, thread_id)
-                self.monitor.poll()
+                if not self._reply_before_poll:
+                    self.monitor.poll()
                 self.emitter.result(token, message, payload)
                 if not self.running:
                     # DDB owns this dedicated LLDB process. Native shutdown and
@@ -1926,6 +1928,9 @@ class Bridge(object):
         error = self._process().Kill()
         if error.Fail():
             raise RuntimeError(_error_text(error))
+        # An exit event retires the session and can close the transport.
+        # Publish the kill result first. The next loop polls before reading.
+        self._reply_before_poll = True
         return "done", {}
 
     def _shutdown(self, arguments):
