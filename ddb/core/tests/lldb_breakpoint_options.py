@@ -186,6 +186,39 @@ class ProcessMonitorTest(unittest.TestCase):
         self.emitter.event.assert_not_called()
         self.assertIsNone(self.monitor.pause_started_ns)
 
+    def test_continue_publishes_delayed_running_and_drains_a_fast_stop(self):
+        api = bridge_module.lldb.SBProcess
+        api.EventIsProcessEvent.return_value = True
+        api.GetProcessFromEvent.return_value = self.process
+        api.GetRestartedFromEvent.return_value = False
+        api.GetStateFromEvent.side_effect = [6, 5]
+        self.thread.IsValid.return_value = True
+        self.monitor.snapshot(self.process)
+        self.emitter.reset_mock()
+        self.process.GetStopID.return_value = 2
+        self.process.Continue.return_value.Fail.return_value = False
+        self.monitor.listener.GetNextEvent.side_effect = [False, True, False]
+        self.monitor.listener.WaitForEvent.return_value = True
+        bridge = object.__new__(bridge_module.Bridge)
+        bridge.monitor = self.monitor
+        bridge._process = Mock(return_value=self.process)
+        self.assertEqual(bridge._continue([]), ("running", {}))
+        self.assertEqual(
+            [event.args[0] for event in self.emitter.event.call_args_list],
+            ["running", "stopped"],
+        )
+        self.assertEqual(self.monitor._last_stop_id, 2)
+
+    def test_repeated_continue_does_not_touch_a_running_inferior(self):
+        self.process.GetState.return_value = 6
+        bridge = object.__new__(bridge_module.Bridge)
+        bridge.monitor = self.monitor
+        bridge._process = Mock(return_value=self.process)
+        bridge._sync_faketime = Mock()
+        self.assertEqual(bridge._record_time_and_continue([]), ("running", {}))
+        bridge._sync_faketime.assert_not_called()
+        self.process.Continue.assert_not_called()
+
     def test_temporary_breakpoint_deletion_follows_the_identified_stop(self):
         self.thread.IsValid.return_value = True
         self.monitor.temporary_breakpoints = {7}

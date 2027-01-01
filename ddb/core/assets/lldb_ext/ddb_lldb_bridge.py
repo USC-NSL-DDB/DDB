@@ -386,11 +386,20 @@ class ProcessMonitor(object):
         if process and process.IsValid():
             self._publish_state(process, process.GetState())
 
-    def poll(self):
+    def poll(self, *, wait_for_resume=False):
+        previous = (self._last_state, self._last_stop_id)
         while self.running:
             event = lldb.SBEvent()
             if not self.listener.GetNextEvent(event):
-                break
+                # Async Continue can return before LLDB queues Running. Wait
+                # once before acknowledging it, unless a new stop or exit
+                # already arrived. Drain subsequent events in native order.
+                if not wait_for_resume or previous != (self._last_state, self._last_stop_id):
+                    break
+                wait_for_resume = False
+                if not self.listener.WaitForEvent(1, event):
+                    self.snapshot()
+                    break
             if not lldb.SBProcess.EventIsProcessEvent(event):
                 continue
             process = lldb.SBProcess.GetProcessFromEvent(event)
@@ -843,11 +852,17 @@ class Bridge(object):
         self.monitor.snapshot(process)
         return "running", {}
 
-    def _continue(self, _arguments):
-        error = self._process().Continue()
+    def _continue(self, _arguments, *, record_time=False):
+        process = self._process()
+        if process.GetState() in (lldb.eStateRunning, lldb.eStateStepping):
+            self.monitor.snapshot(process)
+            return "running", {}
+        faketime = self._sync_faketime() if record_time else None
+        error = process.Continue()
         if error.Fail():
             raise RuntimeError(_error_text(error))
-        return "running", {}
+        self.monitor.poll(wait_for_resume=True)
+        return "running", {"faketime": faketime} if faketime is not None else {}
 
     def _signal(self, arguments):
         if len(arguments) != 1:
@@ -973,11 +988,7 @@ class Bridge(object):
         return new_entry
 
     def _record_time_and_continue(self, arguments):
-        faketime = self._sync_faketime()
-        message, payload = self._continue(arguments)
-        if faketime is not None:
-            payload["faketime"] = faketime
-        return message, payload
+        return self._continue(arguments, record_time=True)
 
     def _record_time_and_next(self, arguments):
         faketime = self._sync_faketime()
