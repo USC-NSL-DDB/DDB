@@ -47,7 +47,7 @@ Use `from ddb_api.barrier import Coordinator` to connect to a backend with
 `Coordinator.connect(path)` or start a managed `ddb serve` with `Coordinator(endpoints, token)`. A task provider in each worker exposes checkpoints. The owner
 can arm a fixed set of attempts, wait for quorum, inspect and release individual
 stops, or cancel outstanding work. See the
-[barrier protocol and Python example](../../docs/api/barriers.md).
+[barrier protocol and Python example](https://github.com/USC-NSL-DDB/DDB/blob/85e17588c3fa8ca62a5f982f0e1c98ac083803ba/ddb/docs/api/barriers.md).
 
 ## Compare live native workers
 
