@@ -33,45 +33,72 @@ fn rpc(service: &str, method: &str) -> String {
     format!("{RPC_ROOT}/ddb.api.v2.{service}/{method}")
 }
 
+fn wait_for_extension(ddb: &DdbProcess, id: &str, expected: &str) -> Value {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let (status, response) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerService", "ListExtensionStates"),
+            &json!({"extensionId": id}),
+            V2_TEST_READ_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let payload = &response["extensionStates"][0]["payloads"][0];
+        if let Some(data) = payload["payloadJson"].as_str() {
+            assert_eq!(payload["extensionId"], id);
+            let state: Value = serde_json::from_str(data).unwrap();
+            if state["status"] == expected {
+                return state;
+            }
+        }
+        assert!(Instant::now() < deadline, "{response}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
-fn observation_panel_refreshes_and_replaces_stale_data_on_failure() {
+fn observations_preserve_typed_values_and_replace_failed_samples() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let dir = tempfile::tempdir().unwrap();
     let executable = dir.path().join("provider");
-    fs::write(&executable, r#"#!/bin/sh
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
 read -r request
 test ! -f "$0.failed" || exit 1
-echo '{"version":1,"provider":"example.workers","targets":[{"id":"a-1","name":"worker","values":{"depth":17}}]}'
-"#).unwrap();
+cat <<'JSON'
+{"version":1,"provider":"example.workers","targets":[
+  {"id":"a-1","name":"worker","coordinate":"rev-9","attributes":{"role":"writer"},
+   "values":{"depth":17,"pending":null,"nested":[true,{"ok":false}]}},
+  {"id":"a-2","name":"worker","error":"not ready"}
+]}
+JSON
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let mut ddb = DdbProcess::spawn_with_v2_conf(
         &[mock_session()],
         &format!("  observation_provider: {}", executable.display()),
     );
     ddb.wait_for_sessions_len(1);
-    let wait_panel = |expected: &str| {
-        let deadline = Instant::now() + WAIT_TIMEOUT;
-        loop {
-            let (status, response) = ddb.api_post_json_with_bearer(
-                &rpc("DebuggerService", "ListExtensionStates"),
-                &json!({"extensionId": "ddb.observations"}),
-                V2_TEST_READ_TOKEN,
-            );
-            assert_eq!(status, StatusCode::OK);
-            let payload = &response["extensionStates"][0]["payloads"][0]["payloadJson"];
-            if let Some(data) = payload.as_str().filter(|s| s.contains(expected)) {
-                let table: Value = serde_json::from_str(data).unwrap();
-                return table["presentations"]["observations"]["rows"].clone();
-            }
-            assert!(Instant::now() < deadline, "{response}");
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
-    let rows = wait_panel("depth");
-    assert_eq!(rows[1], json!(["worker", "depth", "17"]));
+    let state = wait_for_extension(&ddb, "ddb.observations", "partial");
+    assert_eq!(
+        state,
+        json!({
+            "status":"partial","provider":"example.workers","targets":[
+                {"provider":"example.workers","id":"a-1","name":"worker",
+                 "coordinate":"rev-9","attributes":{"role":"writer"},
+                 "values":{"depth":17,"pending":null,"nested":[true,{"ok":false}]}},
+                {"provider":"example.workers","id":"a-2","name":"worker",
+                 "attributes":{},"values":{},"error":"not ready"}
+            ]
+        })
+    );
     fs::write(dir.path().join("provider.failed"), "").unwrap();
-    let rows = wait_panel("Provider failed");
-    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(
+        wait_for_extension(&ddb, "ddb.observations", "failed"),
+        json!({"status":"failed","provider":null,"targets":[]})
+    );
 }
 
 fn proto_u64(value: &Value) -> Option<u64> {

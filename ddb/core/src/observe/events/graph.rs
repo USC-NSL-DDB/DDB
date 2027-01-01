@@ -30,7 +30,6 @@ pub(super) struct View<'a> {
     pub truncated: bool,
     pub contexts: Vec<Context<'a>>,
     pub links: Vec<Relationship<'a>>,
-    pub wait_cycles: Vec<Vec<&'a str>>,
 }
 
 #[derive(Serialize)]
@@ -150,11 +149,6 @@ impl History {
             roots,
             incomplete: self.incomplete,
             truncated,
-            wait_cycles: if self.incomplete || truncated {
-                vec![]
-            } else {
-                super::waits::cycles(&contexts, now)
-            },
             contexts,
             links,
         })
