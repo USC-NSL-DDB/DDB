@@ -445,7 +445,7 @@ class ProcessMonitor(object):
             )
             self._group_started = True
 
-    def _sync_threads(self, process):
+    def _sync_threads(self, process, state):
         current = set()
         for index in range(process.GetNumThreads()):
             thread = process.GetThreadAtIndex(index)
@@ -456,6 +456,10 @@ class ProcessMonitor(object):
                     "thread-created",
                     {"id": _text(thread_id), "group-id": GROUP_ID},
                 )
+        # LLDB can expose an empty or partial list while the inferior runs.
+        # Discover new threads now, but reconcile exits at the next stop.
+        if state in (lldb.eStateRunning, lldb.eStateStepping):
+            current.update(self._threads)
         for thread_id in sorted(self._threads - current):
             self.emitter.event(
                 "thread-exited",
@@ -476,7 +480,7 @@ class ProcessMonitor(object):
                 # instead of publishing a pause that Continue cannot resume.
                 if not thread or not thread.IsValid() or process.GetState() != state:
                     return
-            self._sync_threads(process)
+            self._sync_threads(process, state)
             stop_id = process.GetStopID() if state == lldb.eStateStopped else None
             if state == self._last_state and (
                 state != lldb.eStateStopped or stop_id == self._last_stop_id

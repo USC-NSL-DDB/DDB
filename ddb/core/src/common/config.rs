@@ -317,6 +317,8 @@ fn default_api_output_event_bytes() -> usize {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Conf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_provider: Option<std::path::PathBuf>,
     #[serde(default)]
     pub sudo: bool,
     #[serde(default)]
@@ -385,6 +387,7 @@ pub struct Conf {
 impl Default for Conf {
     fn default() -> Self {
         Self {
+            observation_provider: None,
             sudo: false,
             on_exit: OnExit::default(),
             auto_shutdown: true,
