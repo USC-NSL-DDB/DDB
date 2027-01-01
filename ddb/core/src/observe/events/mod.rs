@@ -4,7 +4,6 @@ mod graph;
 pub(crate) mod live;
 mod model;
 mod stream;
-mod waits;
 
 use anyhow::{ensure, Result};
 use clap::Args;
