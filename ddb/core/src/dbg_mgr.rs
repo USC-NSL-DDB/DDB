@@ -25,6 +25,7 @@ pub struct DbgManager {
 
     discovery: Mutex<Option<DiscoveryRuntime>>,
     admission_task: Mutex<Option<JoinHandle<()>>>,
+    membership: Option<crate::observe::follow::Membership>,
 
     config: Arc<DDBConfig>,
     plugin: Arc<dyn FrameworkPlugin>,
@@ -185,6 +186,7 @@ impl DbgManager {
         plugin: Arc<dyn FrameworkPlugin>,
         supervisor: Arc<SessionSupervisor>,
         factory: SessionFactory,
+        membership: Option<crate::observe::follow::Membership>,
         shutdown: Arc<ShutdownCtrl>,
     ) -> Arc<Self> {
         Arc::new(DbgManager {
@@ -192,6 +194,7 @@ impl DbgManager {
             factory,
             discovery: Mutex::new(None),
             admission_task: Mutex::new(None),
+            membership,
             config,
             plugin,
             shutdown,
@@ -201,7 +204,16 @@ impl DbgManager {
 
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         self.supervisor.start().await?;
-        if self.config.service_discovery.is_some() {
+        if let Some(membership) = &self.membership {
+            let task = crate::observe::follow::spawn(
+                membership.clone(),
+                self.config.clone(),
+                self.factory.clone(),
+                self.supervisor.clone(),
+                self.shutdown.clone(),
+            );
+            self.admission_task.lock().await.replace(task);
+        } else if self.config.service_discovery.is_some() {
             info!("[Service Discovery]: ENABLED. INIT service discovery...");
             if let Some(policy) = self.init_discovery().await? {
                 let services = self
@@ -244,9 +256,17 @@ impl DbgManager {
                 error!(?error, "service discovery shutdown failed");
             }
         }
-        if let Some(task) = self.admission_task.lock().await.take() {
-            task.abort();
-            let _ = task.await;
+        if let Some(mut task) = self.admission_task.lock().await.take() {
+            // Let a pending admission transfer ownership or finish rolling back.
+            // Bound the grace period so a broken transport cannot block cleanup.
+            if self.membership.is_none()
+                || tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
 
         self.supervisor.shutdown().await;

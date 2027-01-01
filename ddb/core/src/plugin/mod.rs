@@ -1,4 +1,5 @@
 mod builtin;
+pub(crate) mod host;
 
 use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
 

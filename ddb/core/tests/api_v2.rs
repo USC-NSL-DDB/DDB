@@ -33,6 +33,177 @@ fn rpc(service: &str, method: &str) -> String {
     format!("{RPC_ROOT}/ddb.api.v2.{service}/{method}")
 }
 
+fn source_config(path: &std::path::Path, id: &str, role: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let content = std::fs::read_to_string(path)
+        .unwrap()
+        .replace("$0", path.to_str().unwrap());
+    std::fs::write(path, &content).unwrap();
+    let digest = format!("{:x}", Sha256::digest(content));
+    format!(
+        "  plugins: {}",
+        json!([{"id":id,"path":path,"sha256":digest,"roles":[role]}])
+    )
+}
+
+#[test]
+fn execution_window_serves_live_and_partial_history_to_readers() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("source");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+read -r request
+test "$request" = '{"version":1,"operation":"events"}'
+printf '%s' '{"version":1,"provider":"demo.app","epoch":"live","seq":1,"kind":"send",'
+printf '%s' '"target":"a","context":"call","values":{"ok":true,"time":null},"links":['
+printf '%s' '{"kind":"calls","to":"handler","evidence":"observed"},'
+echo '{"kind":"prior","to":"handler","evidence":"observed","expires_ms":1}]}'
+printf '%s' '{"version":1,"provider":"demo.app","epoch":"live","seq":3'
+while ! test -f "$0.ready"; do sleep 0.05; done
+echo ',"kind":"receive","target":"b","context":"handler"}'
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ddb = DdbProcess::spawn_with_v2_conf(
+        &[mock_session()],
+        &source_config(&executable, "demo.app", "events"),
+    );
+    ddb.wait_for_sessions_len(1);
+    let query = |token: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ddb"))
+            .args([
+                "follow",
+                "--endpoint",
+                &ddb.api_endpoint(),
+                "--context",
+                "call",
+                "--json",
+            ])
+            .env("DDB_API_TOKEN", token)
+            .output()
+            .unwrap()
+    };
+    let state = wait_for_extension(&ddb, "ddb.executions", "live");
+    let first = &state["records"][0];
+    assert_eq!(state["records"].as_array().unwrap().len(), 1);
+    assert_eq!(state["evicted"], 0);
+    assert_eq!(state["gaps"], 0);
+    assert_eq!(first["event"]["provider"], "demo.app");
+    assert_eq!(first["event"]["epoch"], "live");
+    assert_eq!(first["event"]["seq"], 1);
+    assert_eq!(first["event"]["values"], json!({"ok":true,"time":null}));
+    assert_eq!(first["event"]["links"][1]["expires_ms"], 1);
+    assert!(first["received_ms"].as_u64().unwrap() > 0);
+    assert_eq!(first["gap"], 0);
+    assert_eq!(first["filtered"], false);
+    assert!(!query("invalid").status.success());
+    let output = query(V2_TEST_READ_TOKEN);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let before: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(before["links"][0]["status"], "missing");
+    assert_eq!(before["links"][1]["status"], "expired");
+    assert_eq!(before["incomplete"], false);
+    fs::write(dir.path().join("source.ready"), "").unwrap();
+    let failed = wait_for_extension(&ddb, "ddb.executions", "failed");
+    assert_eq!(failed["gaps"], 1);
+    assert_eq!(failed["records"][0], *first);
+    assert_eq!(failed["records"][1]["gap"], 1);
+    assert_eq!(failed["records"][1]["event"]["seq"], 3);
+    assert_eq!(failed["records"][1]["event"]["context"], "handler");
+    let output = query(V2_TEST_READ_TOKEN);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(after["links"][0]["status"], "resolved");
+    assert_eq!(after["links"][1]["status"], "expired");
+    assert_eq!(after["incomplete"], true);
+}
+
+fn wait_for_extension(ddb: &DdbProcess, id: &str, expected: &str) -> Value {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let (status, response) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerService", "ListExtensionStates"),
+            &json!({"extensionId": id}),
+            V2_TEST_READ_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK);
+        let payload = &response["extensionStates"][0]["payloads"][0];
+        if let Some(data) = payload["payloadJson"].as_str() {
+            assert_eq!(payload["extensionId"], id);
+            let state: Value = serde_json::from_str(data).unwrap();
+            if state["status"] == expected {
+                return state;
+            }
+        }
+        assert!(Instant::now() < deadline, "{response}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn observations_preserve_typed_values_and_replace_failed_samples() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("provider");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+read -r request
+test -z "${DDB_API_TOKEN:-}" || exit 1
+test ! -f "$0.failed" || exit 1
+cat <<'JSON'
+{"version":1,"provider":"example.workers","targets":[
+  {"id":"a-1","name":"worker","coordinate":"rev-9","attributes":{"role":"writer"},
+   "values":{"depth":17,"pending":null,"nested":[true,{"ok":false}]}},
+  {"id":"a-2","name":"worker","error":"not ready"}
+]}
+JSON
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut ddb = DdbProcess::spawn_with_v2_conf(
+        &[mock_session()],
+        &source_config(&executable, "example.workers", "observations"),
+    );
+    ddb.wait_for_sessions_len(1);
+    let state = wait_for_extension(&ddb, "ddb.observations", "partial");
+    assert_eq!(
+        state,
+        json!({
+            "status":"partial","provider":"example.workers","targets":[
+                {"provider":"example.workers","id":"a-1","name":"worker",
+                 "coordinate":"rev-9","attributes":{"role":"writer"},
+                 "values":{"depth":17,"pending":null,"nested":[true,{"ok":false}]}},
+                {"provider":"example.workers","id":"a-2","name":"worker",
+                 "attributes":{},"values":{},"error":"not ready"}
+            ]
+        })
+    );
+    // Replacing the package on disk must not affect an active installation.
+    fs::write(&executable, "#!/bin/sh\nexit 1").unwrap();
+    thread::sleep(Duration::from_millis(2200));
+    wait_for_extension(&ddb, "ddb.observations", "partial");
+    fs::write(dir.path().join("provider.failed"), "").unwrap();
+    assert_eq!(
+        wait_for_extension(&ddb, "ddb.observations", "failed"),
+        json!({"status":"failed","provider":null,"targets":[]})
+    );
+}
+
 fn proto_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -786,4 +957,106 @@ fn v2_protojson_is_fail_closed_scope_checked_and_idempotent_end_to_end() {
     );
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(conflict["code"], "DDB_ERROR_CODE_CONFLICT");
+}
+
+#[test]
+fn installed_package_can_call_back_during_a_public_action() {
+    use sha2::{Digest, Sha256};
+    use std::process::Command;
+
+    // Assemble an independent executable from just the public Python SDK.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("probe");
+    let package = concat!(
+        "#!/usr/bin/python3 -I\n",
+        include_str!("../../sdk/plugin-python/ddb_plugin.py"),
+        r#"
+schema = {"type":"object"}
+def inspect(grant, payload):
+    return grant.list_frames(1)
+action = Action("stack","Stack",schema,schema,inspect,("list_frames",))
+serve("lab.probe","1",[
+    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action,)),
+    Provider("lab.probe.info","Info","Build metadata",schema,{"version":1}),
+])
+"#
+    );
+    std::fs::write(&source, package).unwrap();
+    let sha = format!("{:x}", Sha256::digest(package.as_bytes()));
+    let installed = Command::new(env!("CARGO_BIN_EXE_ddb"))
+        .args(["plugin", "install"])
+        .arg(&source)
+        .args(["--sha256", &sha, "--dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let path = String::from_utf8(installed.stdout).unwrap();
+    let config =
+        json!([{"id":"lab.probe","path":path.trim(),"sha256":sha,"services":["list_frames"]}]);
+    let mut ddb =
+        DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
+    ddb.wait_for_sessions_len(1);
+    ddb.wait_for_stdout_count("thread-created", 1);
+    ddb.wait_for_stdout_count("*stopped", 1);
+    let read = |method: &str, params: Value| {
+        let (status, data) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerService", method),
+            &params,
+            V2_TEST_READ_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK, "{data:?}");
+        data
+    };
+    let caps = read("GetCapabilities", json!({}));
+    let providers = caps["capabilities"]["extensions"].as_array().unwrap();
+    assert!(providers
+        .iter()
+        .any(|p| p["extensionId"] == "lab.probe.info"));
+    let provider = providers
+        .iter()
+        .find(|p| p["extensionId"] == "lab.probe.read")
+        .unwrap();
+    let action = &provider["actions"][0];
+    let session = read("ListSessions", json!({}))["sessions"][0]["sessionId"].clone();
+    let thread = read(
+        "ListThreads",
+        json!({"target":{"session":{"sessionId":session}}}),
+    )["threads"][0]["threadId"]
+        .clone();
+    wait_for_frames(&ddb, thread.as_str().unwrap(), V2_TEST_READ_TOKEN);
+    let target = json!({"thread":{"threadId":thread}});
+    let execution = read("GetExecutionState", json!({"target":target}));
+    let state = &execution["executionState"];
+    let stop = format!(
+        "{}@{}",
+        state["executionStateId"].as_str().unwrap(),
+        proto_u64(&state["revision"]).unwrap()
+    );
+    let request = json!({
+        "context":{"idempotencyKey":"stack-read"},
+        "extensionId":provider["extensionId"],"actionId":action["id"],"target":target,
+        "payload":{"extensionId":provider["extensionId"],"schemaVersion":provider["version"],
+        "schemaUri":action["requestSchemaUri"],"mediaType":"application/json",
+        "payloadJson":json!({"stop":stop}).to_string()}
+    });
+    let method = rpc("DebuggerControlService", "InvokeExtensionAction");
+    let (status, _) = ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN);
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, admission) =
+        ddb.api_post_json_with_bearer(&method, &request, V2_TEST_CONTROL_TOKEN);
+    assert!(status.is_success(), "{admission}");
+    let op = wait_for_terminal_operation(
+        &ddb,
+        admission["operation"]["operationId"].as_str().unwrap(),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(op["state"], "OPERATION_STATE_COMPLETED", "{op}");
+    let payload = &op["result"]["extensionAction"]["payload"];
+    assert_eq!(payload["schemaUri"], action["responseSchemaUri"]);
+    let page: Value = serde_json::from_str(payload["payloadJson"].as_str().unwrap()).unwrap();
+    assert_eq!(page["thread"], thread);
+    assert_eq!(page["session"], session);
+    assert_eq!(page["stop"], stop);
+    assert_eq!(page["frames"].as_array().unwrap().len(), 1);
 }

@@ -157,6 +157,9 @@ pub struct StaticSessionConfig {
     pub binary_path: String,
     #[serde(default)]
     pub binary_args: Vec<String>,
+    /// Local GDB starts this argv as a remote serial protocol transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdb_remote_pipe: Option<Vec<String>>,
     #[serde(default)]
     pub stop_at_entry: bool,
     /// Optional session-specific shutdown policy. When omitted, Conf.on_exit
@@ -179,6 +182,7 @@ impl Default for StaticSessionConfig {
             start_mode: StaticSessionStartMode::default(),
             binary_path: String::new(),
             binary_args: Vec::new(),
+            gdb_remote_pipe: None,
             stop_at_entry: false,
             on_exit: None,
             mock: MockSessionConfig::default(),
@@ -317,6 +321,11 @@ pub struct Conf {
     pub sudo: bool,
     #[serde(default)]
     pub on_exit: OnExit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<crate::barrier::Coordination>,
+    /// Explicitly trusted local packages and their callback grants.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugin::host::Package>,
     #[serde(default = "default_auto_shutdown")]
     pub auto_shutdown: bool, // whether to auto shutdown the DDB when all debuggee processes exit.
     #[serde(default = "default_api_svr_port")]
@@ -376,6 +385,8 @@ impl Default for Conf {
         Self {
             sudo: false,
             on_exit: OnExit::default(),
+            plugins: Vec::new(),
+            coordination: None,
             auto_shutdown: true,
             api_server_port: default_vals::DEFAULT_API_SVR_PORT,
             api_server_bind: default_api_server_bind(),

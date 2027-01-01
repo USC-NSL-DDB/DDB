@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -12,7 +12,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{timestamp_after, timestamp_now, ApplicationError};
+use super::{timestamp_after, timestamp_now, ApplicationError, PrincipalContext};
 use crate::api::telemetry::{
     record_idempotent_replay, record_operation_store_depth, record_operation_transition,
 };
@@ -68,7 +68,42 @@ struct StoredOperation {
     session_ids: Vec<u64>,
     group_ids: Vec<u64>,
     idempotency_scope: IdempotencyScope,
+    cancellation_scope: Option<IdempotencyScope>,
     expires_at: Instant,
+    control: Option<Arc<OperationControl>>,
+}
+
+/// A single worker waits for cancellation. Dispatch holds the same gate as
+/// revocation, only for the synchronous handoff to the debugger transport.
+#[derive(Debug)]
+pub(crate) struct OperationControl {
+    pub(super) deadline: tokio::time::Instant,
+    cancelled: Mutex<bool>,
+    wake: tokio::sync::Notify,
+}
+
+impl OperationControl {
+    pub(super) fn new(deadline: tokio::time::Instant) -> Arc<Self> {
+        Arc::new(Self {
+            deadline,
+            cancelled: Mutex::new(false),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    pub(super) fn while_active<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let cancelled = self.cancelled.lock().unwrap_or_else(|err| err.into_inner());
+        (!*cancelled && tokio::time::Instant::now() < self.deadline).then(f)
+    }
+
+    pub(super) async fn cancelled(&self) {
+        self.wake.notified().await;
+    }
+
+    fn revoke(&self) {
+        *self.cancelled.lock().unwrap_or_else(|err| err.into_inner()) = true;
+        self.wake.notify_one();
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +149,19 @@ impl OperationStore {
         principal_scope: &str,
         request_fingerprint: &[u8],
     ) -> Result<Option<Operation>, ApplicationError> {
+        let scope = self.idempotency_scope(context, principal_scope)?;
+        let request_fingerprint: [u8; 32] = Sha256::digest(request_fingerprint).into();
+        let mut state = self.state();
+        self.prune_expired(&mut state, Instant::now());
+        record_operation_store_depth(state.operations.len(), state.reserved_bytes);
+        Self::replay(&state, &scope, request_fingerprint)
+    }
+
+    fn idempotency_scope(
+        &self,
+        context: Option<&RequestContext>,
+        principal_scope: &str,
+    ) -> Result<IdempotencyScope, ApplicationError> {
         let idempotency_key =
             required_idempotency_key(context, self.config.max_idempotency_key_bytes)?;
         if principal_scope.is_empty() {
@@ -122,15 +170,18 @@ impl OperationStore {
                 "principal context is required for mutation admission",
             ));
         }
-        let scope = IdempotencyScope {
+        Ok(IdempotencyScope {
             principal: principal_scope.to_string(),
             key_reference: self.key_reference(principal_scope, idempotency_key),
-        };
-        let request_fingerprint: [u8; 32] = Sha256::digest(request_fingerprint).into();
-        let mut state = self.state();
-        self.prune_expired(&mut state, Instant::now());
-        record_operation_store_depth(state.operations.len(), state.reserved_bytes);
-        let Some(existing) = state.idempotency.get(&scope) else {
+        })
+    }
+
+    fn replay(
+        state: &StoreState,
+        scope: &IdempotencyScope,
+        request_fingerprint: [u8; 32],
+    ) -> Result<Option<Operation>, ApplicationError> {
+        let Some(existing) = state.idempotency.get(scope) else {
             return Ok(None);
         };
         if existing.request_fingerprint != request_fingerprint {
@@ -161,7 +212,7 @@ impl OperationStore {
         resolved_target_count: u32,
         resolved_session_ids: &[u64],
         resolved_group_ids: &[u64],
-        cancellable: bool,
+        control: Option<Arc<OperationControl>>,
         request_fingerprint: &[u8],
     ) -> Result<OperationAdmission, ApplicationError> {
         self.admit_with(
@@ -174,7 +225,7 @@ impl OperationStore {
             resolved_target_count,
             resolved_session_ids,
             resolved_group_ids,
-            cancellable,
+            control,
             request_fingerprint,
             || Ok(()),
         )
@@ -194,41 +245,17 @@ impl OperationStore {
         resolved_target_count: u32,
         resolved_session_ids: &[u64],
         resolved_group_ids: &[u64],
-        cancellable: bool,
+        control: Option<Arc<OperationControl>>,
         request_fingerprint: &[u8],
         on_admission: impl FnOnce() -> Result<(), ApplicationError>,
     ) -> Result<OperationAdmission, ApplicationError> {
-        let idempotency_key =
-            required_idempotency_key(context, self.config.max_idempotency_key_bytes)?;
-        if principal_scope.is_empty() {
-            return Err(ApplicationError::new(
-                DdbErrorCode::Unauthenticated,
-                "principal context is required for mutation admission",
-            ));
-        }
-
-        let scope = IdempotencyScope {
-            principal: principal_scope.to_string(),
-            key_reference: self.key_reference(principal_scope, idempotency_key),
-        };
+        let scope = self.idempotency_scope(context, principal_scope)?;
         let request_fingerprint: [u8; 32] = Sha256::digest(request_fingerprint).into();
         let now = Instant::now();
         let mut state = self.state();
         self.prune_expired(&mut state, now);
 
-        if let Some(existing) = state.idempotency.get(&scope) {
-            if existing.request_fingerprint != request_fingerprint {
-                return Err(ApplicationError::new(
-                    DdbErrorCode::Conflict,
-                    "idempotency key was already used for a different mutation",
-                ));
-            }
-            let operation = state
-                .operations
-                .get(&existing.operation_id)
-                .expect("idempotency index must reference a retained operation")
-                .operation
-                .clone();
+        if let Some(operation) = Self::replay(&state, &scope, request_fingerprint)? {
             let kind =
                 OperationKind::try_from(operation.kind).unwrap_or(OperationKind::Unspecified);
             drop(state);
@@ -260,7 +287,7 @@ impl OperationStore {
             target_outcomes: Vec::new(),
             state_revision: None,
             state_event_cursor: None,
-            cancellable,
+            cancellable: control.is_some(),
             revision: 1,
             expires_at: Some(timestamp_after(self.config.retention)),
         };
@@ -283,6 +310,8 @@ impl OperationStore {
                 session_ids: resolved_session_ids.to_vec(),
                 group_ids: resolved_group_ids.to_vec(),
                 idempotency_scope: scope,
+                cancellation_scope: None,
+                control,
                 expires_at: now + self.config.retention,
             },
         );
@@ -402,17 +431,69 @@ impl OperationStore {
         })
     }
 
-    pub(crate) fn cancel(&self, operation_id: &str) -> Result<Operation, ApplicationError> {
-        let current = self.get(operation_id)?;
-        if !current.cancellable {
+    /// Cancellation has its own idempotency key but retains the original
+    /// operation. Keep both keys together until that record is evicted.
+    pub(crate) fn cancel(
+        &self,
+        operation_id: &str,
+        principal: &PrincipalContext,
+        context: Option<&RequestContext>,
+        fingerprint: &[u8],
+        validate: impl FnOnce(&Operation) -> Result<(), ApplicationError>,
+    ) -> Result<OperationAdmission, ApplicationError> {
+        use ddb_api_types::v2::PermissionScope;
+        let scope = self.idempotency_scope(context, principal.id())?;
+        let request_fingerprint = Sha256::digest(fingerprint).into();
+        let mut state = self.state();
+        self.prune_expired(&mut state, Instant::now());
+        let owner = &state
+            .operations
+            .get(operation_id)
+            .ok_or_else(|| ApplicationError::not_found("operation"))?
+            .idempotency_scope
+            .principal;
+        if !principal.allows(PermissionScope::Control)
+            || (owner != principal.id() && !principal.allows(PermissionScope::Admin))
+        {
+            return Err(ApplicationError::new(
+                DdbErrorCode::PermissionDenied,
+                "only the controlling caller or an administrator can cancel this operation",
+            ));
+        }
+        if let Some(operation) = Self::replay(&state, &scope, request_fingerprint)? {
+            return Ok(OperationAdmission {
+                operation,
+                newly_admitted: false,
+            });
+        }
+        let stored = state
+            .operations
+            .get_mut(operation_id)
+            .expect("checked operation under the store lock");
+        validate(&stored.operation)?;
+        if !stored.operation.cancellable {
             return Err(ApplicationError::new(
                 DdbErrorCode::NotCancellable,
                 "operation cannot be cancelled in its current state",
             )
             .with_operation_id(operation_id));
         }
-        self.update(operation_id, OperationState::Cancelled, |operation| {
+        let operation = self.transition(stored, OperationState::Cancelled, |operation| {
             operation.cancellable = false;
+        })?;
+        stored.cancellation_scope = Some(scope.clone());
+        state.idempotency.insert(
+            scope,
+            IdempotencyEntry {
+                operation_id: operation_id.into(),
+                request_fingerprint,
+            },
+        );
+        drop(state);
+        record_operation_transition(&operation);
+        Ok(OperationAdmission {
+            operation,
+            newly_admitted: true,
         })
     }
 
@@ -429,6 +510,19 @@ impl OperationStore {
             .operations
             .get_mut(operation_id)
             .ok_or_else(|| ApplicationError::not_found("operation"))?;
+        let operation = self.transition(stored, next, mutate)?;
+        record_operation_store_depth(state.operations.len(), state.reserved_bytes);
+        drop(state);
+        record_operation_transition(&operation);
+        Ok(operation)
+    }
+
+    fn transition(
+        &self,
+        stored: &mut StoredOperation,
+        next: OperationState,
+        mutate: impl FnOnce(&mut Operation),
+    ) -> Result<Operation, ApplicationError> {
         let current =
             OperationState::try_from(stored.operation.state).unwrap_or(OperationState::Unspecified);
         if !valid_transition(current, next) {
@@ -436,7 +530,7 @@ impl OperationStore {
                 DdbErrorCode::Conflict,
                 format!("operation cannot transition from {current:?} to {next:?}"),
             )
-            .with_operation_id(operation_id));
+            .with_operation_id(&stored.operation.operation_id));
         }
 
         let mut candidate = stored.operation.clone();
@@ -451,11 +545,11 @@ impl OperationStore {
 
         stored.operation = candidate.clone();
         if terminal(next) {
-            stored.expires_at = now + self.config.retention;
+            if let Some(control) = stored.control.take() {
+                control.revoke();
+            }
+            stored.expires_at = Instant::now() + self.config.retention;
         }
-        record_operation_store_depth(state.operations.len(), state.reserved_bytes);
-        drop(state);
-        record_operation_transition(&candidate);
         Ok(candidate)
     }
 
@@ -501,6 +595,9 @@ impl OperationStore {
     fn remove(&self, state: &mut StoreState, operation_id: &str) {
         if let Some(stored) = state.operations.remove(operation_id) {
             state.idempotency.remove(&stored.idempotency_scope);
+            if let Some(scope) = stored.cancellation_scope {
+                state.idempotency.remove(&scope);
+            }
             state.order.retain(|id| id != operation_id);
             state.reserved_bytes = state
                 .reserved_bytes
@@ -624,7 +721,7 @@ mod tests {
             2,
             &[1, 2],
             &[],
-            false,
+            None,
             fingerprint,
         )
     }
@@ -681,7 +778,7 @@ mod tests {
                     1,
                     &[],
                     &[],
-                    false,
+                    None,
                     b"same",
                     || {
                         entered.send(()).unwrap();
@@ -725,7 +822,7 @@ mod tests {
                 1,
                 &[],
                 &[],
-                false,
+                None,
                 b"same",
                 || {
                     control.advance();
@@ -751,7 +848,7 @@ mod tests {
                 1,
                 &[],
                 &[],
-                false,
+                None,
                 b"request",
                 effect,
             )
@@ -815,7 +912,7 @@ mod tests {
                 1,
                 &[],
                 &[],
-                false,
+                None,
                 b"request",
             )
             .unwrap_err();

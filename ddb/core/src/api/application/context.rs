@@ -90,6 +90,19 @@ impl RequestScope {
         &self.request_id
     }
 
+    pub(super) fn bounded_deadline(
+        &self,
+        limit: Duration,
+    ) -> Result<tokio::time::Instant, ApplicationError> {
+        let now = tokio::time::Instant::now();
+        let remaining = match &self.deadline {
+            Some(deadline) => duration_until(deadline, &timestamp_now())
+                .ok_or_else(ApplicationError::deadline_exceeded)?,
+            None => limit,
+        };
+        Ok(now + remaining.min(limit))
+    }
+
     pub(crate) fn ensure_active(&self) -> Result<(), ApplicationError> {
         if self
             .deadline

@@ -41,6 +41,20 @@ ddb tui attach --backend gdb --pid 12345
 Launch defaults to killing the launched program when the TUI exits. Attach
 defaults to detaching and leaving the original process alive.
 
+## External providers
+
+Use `ddb observe --provider ./workers.py --samples 3` to sample external
+providers and compare values across worker instances. See the
+[provider protocol and runnable example](ddb/docs/api/observation-providers.md).
+
+Use `ddb events --provider ./worker-events --json` for a stream of
+execution events. [Event rules](ddb/docs/api/events.md) can capture
+the same process on a warning. Use `ddb follow --from events.ndjson --context ID`
+to navigate from an attempt to its recorded handler.
+
+Use [task barriers](ddb/docs/api/barriers.md) to inspect cooperating workers
+and release one exact task at a time through a local backend.
+
 ## Backend ownership modes
 
 Use managed mode for ordinary local and distributed debugging:
@@ -146,7 +160,8 @@ cross the same public API available to community clients:
   `ddb-api-conformance`
 - [TypeScript SDK](ddb/sdk/typescript/README.md)
 - [Python SDK](ddb/sdk/python/README.md)
-- [extension authoring](ddb/docs/api/extension-authoring.md)
+- [installing and writing headless plugins](ddb/docs/api/installed-plugins.md)
+- [built-in extension providers](ddb/docs/api/extension-authoring.md)
 - [two-binary/one-command ADR](ddb/docs/api/adr/0006-two-binaries-one-command.md)
 - [integrated debugger user guide](ddb/docs/ddb-tui-user-guide.md)
 - [integrated 0.1 release notes](ddb/docs/releases/ddb-tui-integrated-0.1.md)

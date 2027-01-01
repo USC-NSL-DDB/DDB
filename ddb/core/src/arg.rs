@@ -40,11 +40,34 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Follow an execution context through recorded or live relationships.
+    Follow(crate::observe::events::follow::Options),
+    /// Stream attributed execution events and capture matching target state.
+    Events(crate::observe::events::Options),
+    /// Collect and compare observations from external providers.
+    Observe(crate::observe::Options),
     /// Run DDB as an API service without the stdin command loop.
     Serve(ServeArgs),
+    /// Manage independently distributed DDB plugins.
+    #[command(subcommand)]
+    Plugin(PluginCommand),
     /// Start the companion ddb-tui frontend.
     #[command(disable_help_flag = true, disable_version_flag = true)]
     Tui(TuiArgs),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PluginCommand {
+    /// Verify a self-contained executable and install it by digest.
+    Install {
+        source: PathBuf,
+        /// Lowercase SHA-256 from the trusted publisher.
+        #[arg(long)]
+        sha256: String,
+        /// Absolute installation directory.
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 #[derive(ClapArgs, Debug, Clone, Default)]

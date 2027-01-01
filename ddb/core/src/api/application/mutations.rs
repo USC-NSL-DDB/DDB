@@ -36,6 +36,7 @@ use crate::{
     state::{BkptLoc, BreakpointProperties, BreakpointSnapshot, SubBreakpointSnapshot},
 };
 
+use super::extension_inspection::Inspection;
 use super::service::StopFrameKey;
 use super::{
     ApplicationError, CommandPortError, DdbApplicationService, PrincipalContext, RequestScope,
@@ -43,6 +44,7 @@ use super::{
 };
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const EXTENSION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SIGNAL_BYTES: usize = 128;
 const MAX_DYNAMIC_NODES: usize = 2_048;
 const MAX_RETAINED_RESULT_BYTES: usize = 48 * 1024;
@@ -145,6 +147,7 @@ struct ExtensionOperationTask {
     session_ids: Vec<u64>,
     registry: Arc<ExtensionRegistry>,
     invocation: ExtensionInvocation,
+    inspection: Option<Inspection>,
 }
 
 impl CompletionProjection {
@@ -862,13 +865,6 @@ impl DdbApplicationService {
         request: InvokeExtensionActionRequest,
     ) -> Result<OperationAdmissionResponse, ApplicationError> {
         let scope = RequestScope::begin(request.context.as_ref())?;
-        let fingerprint = fingerprint_without_context(&request, |request| request.context = None);
-        if let Some(response) =
-            self.idempotent_response(principal, &scope, request.context.as_ref(), &fingerprint)?
-        {
-            return Ok(response);
-        }
-
         let registry = self.queries.extension_registry();
         let action = registry
             .action(&request.extension_id, &request.action_id)
@@ -892,6 +888,12 @@ impl DdbApplicationService {
                 "the authenticated principal lacks the extension action scope",
             ));
         }
+        let fingerprint = fingerprint_without_context(&request, |request| request.context = None);
+        if let Some(response) =
+            self.idempotent_response(principal, &scope, request.context.as_ref(), &fingerprint)?
+        {
+            return Ok(response);
+        }
         let payload = request
             .payload
             .clone()
@@ -910,10 +912,28 @@ impl DdbApplicationService {
             .validate_invocation(&invocation)
             .map_err(extension_invocation_error)?;
         self.validate_preconditions(request.preconditions.as_ref(), None)?;
-        let resolved = self
-            .target_resolver()
-            .resolve(request.target.as_ref(), TargetPurpose::Command)
-            .await?;
+        let resolved = scope
+            .wait(
+                self.target_resolver()
+                    .resolve(request.target.as_ref(), TargetPurpose::Command),
+            )
+            .await??;
+        let inspection =
+            if registry.requires_stopped_thread(&invocation.extension_id, &invocation.action_id) {
+                Some(
+                    scope
+                        .wait(Inspection::pin(
+                            self,
+                            principal,
+                            &invocation,
+                            &resolved,
+                            scope.bounded_deadline(EXTENSION_TIMEOUT)?,
+                        ))
+                        .await??,
+                )
+            } else {
+                None
+            };
         invocation.target = resolved.public.clone();
         let resolved_group_ids = public_target_group_ids(&resolved.public, &self.ids)?;
         scope.ensure_active()?;
@@ -927,7 +947,7 @@ impl DdbApplicationService {
             resolved.resolved_target_count,
             &resolved.session_ids,
             &resolved_group_ids,
-            false,
+            inspection.as_ref().map(|binding| binding.control.clone()),
             &fingerprint,
         )?;
         if admission.newly_admitted {
@@ -939,6 +959,7 @@ impl DdbApplicationService {
                 session_ids: resolved.session_ids,
                 registry,
                 invocation,
+                inspection,
             };
             tokio::spawn(async move {
                 service.run_extension_operation(task).await;
@@ -952,26 +973,33 @@ impl DdbApplicationService {
 
     pub(crate) fn cancel_operation(
         &self,
-        _principal: &PrincipalContext,
+        principal: &PrincipalContext,
         request: CancelOperationRequest,
     ) -> Result<OperationAdmissionResponse, ApplicationError> {
         let scope = RequestScope::begin(request.context.as_ref())?;
         let operation_id = self
             .target_resolver()
             .operation_id(request.target.as_ref())?;
-        let operation = self.operations.get(&operation_id)?;
-        if !operation.cancellable {
-            return Err(ApplicationError::new(
-                DdbErrorCode::NotCancellable,
-                "operation cannot be cancelled",
-            )
-            .with_operation_id(operation_id));
+        let fingerprint = fingerprint_without_context(&request, |request| request.context = None);
+        let admission = self.operations.cancel(
+            &operation_id,
+            principal,
+            request.context.as_ref(),
+            &fingerprint,
+            |operation| {
+                scope.ensure_active()?;
+                self.validate_preconditions(
+                    request.preconditions.as_ref(),
+                    Some((&operation_id, operation.revision)),
+                )
+            },
+        )?;
+        if admission.newly_admitted {
+            self.publish_operation(&admission.operation)?;
         }
-        let operation = self.operations.cancel(&operation_id)?;
-        self.publish_operation(&operation)?;
         Ok(OperationAdmissionResponse {
             context: Some(scope.response_context(self.server_instance_id())),
-            operation: Some(operation),
+            operation: Some(admission.operation),
         })
     }
 
@@ -1016,7 +1044,7 @@ impl DdbApplicationService {
             1,
             &[],
             &[],
-            false,
+            None,
             &fingerprint,
         )?;
         if admission.newly_admitted {
@@ -1081,7 +1109,7 @@ impl DdbApplicationService {
             resolved.resolved_target_count,
             &resolved.session_ids,
             &resolved_group_ids,
-            false,
+            None,
             fingerprint,
             || {
                 scope.ensure_active()?;
@@ -1304,6 +1332,7 @@ impl DdbApplicationService {
             session_ids,
             registry,
             invocation,
+            inspection,
         } = task;
         let running = match self.operations.mark_running(&operation_id) {
             Ok(operation) => operation,
@@ -1311,32 +1340,43 @@ impl DdbApplicationService {
         };
         let _ = self.publish_operation(&running);
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(30),
-            registry.invoke(invocation, MAX_RETAINED_RESULT_BYTES),
-        )
-        .await;
-        let payload = match result {
-            Ok(Ok(payload)) => payload,
-            Ok(Err(error)) => {
-                self.fail_operation(
-                    &operation_id,
-                    &request_id,
-                    extension_invocation_error(error),
-                    &session_ids,
-                );
-                return;
+        let deadline = inspection.as_ref().map_or_else(
+            || tokio::time::Instant::now() + EXTENSION_TIMEOUT,
+            |inspection| inspection.control.deadline,
+        );
+        let invoke = async {
+            let result = if let Some(inspection) = &inspection {
+                inspection.ensure_current().await?;
+                let result = registry
+                    .invoke_with_services(invocation, MAX_RETAINED_RESULT_BYTES, inspection)
+                    .await;
+                inspection.ensure_current().await?;
+                result
+            } else {
+                registry.invoke(invocation, MAX_RETAINED_RESULT_BYTES).await
+            };
+            result.map_err(extension_invocation_error)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = async {
+                if let Some(inspection) = &inspection {
+                    inspection.control.cancelled().await;
+                }
+            }, if inspection.is_some() => return,
+            _ = tokio::time::sleep_until(deadline) => Err(ApplicationError::deadline_exceeded()),
+            result = invoke => {
+                if tokio::time::Instant::now() >= deadline {
+                    Err(ApplicationError::deadline_exceeded())
+                } else {
+                    result
+                }
             }
-            Err(_) => {
-                self.fail_operation(
-                    &operation_id,
-                    &request_id,
-                    ApplicationError::new(
-                        DdbErrorCode::DeadlineExceeded,
-                        "extension action exceeded the execution deadline",
-                    ),
-                    &session_ids,
-                );
+        };
+        let payload = match result {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.fail_operation(&operation_id, &request_id, error, &session_ids);
                 return;
             }
         };
@@ -1799,6 +1839,18 @@ impl DdbApplicationService {
     }
 
     fn publish_operation(&self, operation: &Operation) -> Result<(), ApplicationError> {
+        // Another caller may cancel an extension between its store transition
+        // and this publication. Never append an earlier revision after it.
+        let _order = (operation.kind == OperationKind::ExtensionAction as i32).then(|| {
+            self.extension_events
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+        });
+        if operation.cancellable
+            && self.operations.get(&operation.operation_id)?.revision != operation.revision
+        {
+            return Ok(());
+        }
         let resource = resource_upsert::Resource::Operation(operation.clone());
         let mut context = StateEventContext::from_resource(&resource);
         let (session_ids, group_ids) = self.operations.target_context(&operation.operation_id)?;

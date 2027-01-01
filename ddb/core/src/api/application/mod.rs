@@ -10,6 +10,7 @@ mod context;
 mod debugger_reads;
 mod error;
 mod execution_guard;
+mod extension_inspection;
 mod ids;
 mod journal;
 mod mutations;
