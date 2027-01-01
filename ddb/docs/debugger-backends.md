@@ -289,3 +289,91 @@ warmup policy; do not treat moving work across that boundary as eliminating it.
 Do not add a second parse/serialize cycle between `DebuggerProtocol` and
 command flow. If a backend requires a bridge, its structured output should map
 directly to the neutral record schema.
+
+## Attach through a local GDB remote pipe
+
+With GDB on the developer machine, each static attach session can run a
+trusted transport helper that speaks the GDB remote serial protocol on
+standard input and output. The helper chooses and verifies the process.
+For a container, verify the selected Pod UID, container incarnation, process
+start time and executable identity before starting gdbserver in the container.
+
+```yaml
+Conf:
+  on_exit: detach
+StaticSessions:
+  - tag: worker-1
+    start_mode: attach
+    pid: 1234
+    binary_path: /local/symbols/worker
+    gdb_remote_pipe: ["/usr/bin/gdbserver", "--attach", "-", "1234"]
+```
+
+Start with `ddb tui config.yaml` or `ddb serve config.yaml`. Replace 1234
+and the symbol file for your own test process. The example runs gdbserver
+locally. A remote helper may use the same pipe with a different argv.
+The required positive pid describes the intended target. GDB executes the
+supplied argv, which must select that PID itself. DDB never adds a second
+local attach. Optional binary_path loads matching local symbols first.
+Only use trusted configurations and helpers. GDB runs each pipe through a
+shell with each argument individually quoted. DDB rejects multiline arguments,
+sudo, binary launch, other debugger backends and kill-on-exit in this mode.
+
+## Follow a group of GDB targets
+
+Use this mode only when you intend to attach to every matching instance,
+including future replacements. Attaching stops the process and can affect
+timeouts or health checks. For read-only discovery, run `ddb observe`.
+
+```yaml
+Conf:
+  plugins:
+    - id: team.workers
+      path: /opt/team/worker-provider
+      sha256: "<verified digest>"
+      roles: [observations]
+      attach: {group: workers, symbols: /opt/build/worker}
+  auto_shutdown: false
+  on_exit: detach
+```
+
+Start `ddb tui workers.yaml` or `ddb serve workers.yaml`. Use one trusted
+local executable, one matching local binary and one service group. Leave
+`StaticSessions` and `ServiceDiscovery` unset. Select the workers group
+when adding a breakpoint. Continue the stopped sessions and watch for
+new sessions as the application changes.
+
+Publication and admission use the same sample. A slow admission can skip intermediate samples. The host stages a verified package in a private directory. Only the explicit attach grant enables remote pipes. The package receives a clean environment and can read non-secret string settings from `settings.json` beside its executable.
+
+The executable implements two modes.
+
+1. With no arguments it answers the [v1 snapshot request](api/observation-providers.md).
+   Return a complete list of eligible instances, each with a positive decimal
+   PID in the string attribute `ddb.pid`. Include the process incarnation
+   in the opaque ID. A PID or display name alone can be reused.
+
+   ```json
+   {"version":1,"provider":"team.workers","targets":[{"name":"worker-a","id":"instance-8a2","attributes":{"ddb.pid":"1"}}]}
+   ```
+
+2. With `--ddb-attach ID` it receives the ID as one argument, verifies the
+   target still belongs to the selected workload and matches the expected
+   process, PID and executable, then runs a GDB remote transport on stdio.
+   Reject stale instances. Never infer a replacement from a name. Reserve
+   stdin and stdout for GDB in this mode. The executable and symbol path
+   come exclusively from the local configuration.
+
+DDB polls two seconds after each observation. It rejects incomplete
+snapshots, duplicate IDs, a change of provider name, more than 64 targets
+and discovery calls exceeding ten seconds. A failed poll preserves previous
+membership. Return a nonzero exit on discovery failure. A successful empty
+list requests detach from every member.
+
+DDB retries failed admissions on subsequent polls. Once admitted, an
+instance is remembered until absent from a complete snapshot, even after
+manual detach or loss of transport. Restart DDB to retry it immediately.
+Replacement IDs receive new session IDs. Group breakpoints are installed
+on joining sessions while the group exists. There is a gap before attachment.
+Keep one member attached during a rollout and recheck rules if the group
+empties. A successful startup alone does not guarantee that all instances
+are attached. Check sessions and diagnostics before relying on a breakpoint.

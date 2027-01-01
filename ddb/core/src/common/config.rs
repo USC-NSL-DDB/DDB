@@ -157,6 +157,9 @@ pub struct StaticSessionConfig {
     pub binary_path: String,
     #[serde(default)]
     pub binary_args: Vec<String>,
+    /// Local GDB starts this argv as a remote serial protocol transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdb_remote_pipe: Option<Vec<String>>,
     #[serde(default)]
     pub stop_at_entry: bool,
     /// Optional session-specific shutdown policy. When omitted, Conf.on_exit
@@ -179,6 +182,7 @@ impl Default for StaticSessionConfig {
             start_mode: StaticSessionStartMode::default(),
             binary_path: String::new(),
             binary_args: Vec::new(),
+            gdb_remote_pipe: None,
             stop_at_entry: false,
             on_exit: None,
             mock: MockSessionConfig::default(),

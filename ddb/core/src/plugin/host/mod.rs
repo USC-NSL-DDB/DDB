@@ -1,6 +1,23 @@
 //! Installed plugins adapt to the same registry and operation store as linked
 //! providers. Only the host can mint a callback for an admitted operation.
 mod artifact;
+mod source;
+pub(crate) use source::{Attachment, Role, Source, Sources};
+
+fn isolated(path: &std::path::Path, dir: &std::path::Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C.UTF-8");
+    command
+}
+
+fn default_roles() -> BTreeSet<Role> {
+    BTreeSet::from([Role::Actions])
+}
+
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -44,6 +61,12 @@ pub(crate) struct Package {
     id: String,
     path: PathBuf,
     sha256: String,
+    #[serde(default = "default_roles")]
+    roles: BTreeSet<Role>,
+    #[serde(default)]
+    pub attach: Option<Attachment>,
+    #[serde(default)]
+    settings: BTreeMap<String, String>,
     #[serde(default)]
     services: BTreeSet<Service>,
 }
@@ -91,6 +114,9 @@ pub(crate) async fn load(
     for package in packages {
         ensure!(package.path.is_absolute(), "plugin path must be absolute");
         ensure!(names.insert(&package.id), "duplicate plugin package");
+        if !package.roles.contains(&Role::Actions) {
+            continue;
+        }
         let (connection, registration) = Connection::open(package, shutdown.subscribe()).await?;
         let connection = Arc::new(connection);
         ensure!(

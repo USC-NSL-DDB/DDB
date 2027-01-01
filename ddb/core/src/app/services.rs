@@ -87,7 +87,29 @@ impl ApplicationServices {
             command_executor.clone(),
             SourceResolutionPolicy::configured(),
         );
-        let installed = crate::plugin::host::load(&config.conf.plugins, &shutdown).await?;
+        let mut installed = crate::plugin::host::load(&config.conf.plugins, &shutdown).await?;
+        let sources = crate::plugin::host::Sources::stage(&config.conf.plugins)?;
+        let mut membership = None;
+        if let Some(source) = sources.observations {
+            let sender = if config.conf.plugins.iter().any(|p| p.attach.is_some()) {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                membership = Some(crate::observe::follow::Membership {
+                    source: source.clone(),
+                    snapshots: rx,
+                });
+                Some(tx)
+            } else {
+                None
+            };
+            installed.push(crate::observe::publication::start(
+                source,
+                sender,
+                &runtime_model,
+            )?);
+        }
+        if let Some(source) = sources.events {
+            installed.push(crate::observe::events::live::start(source, &runtime_model)?);
+        }
         let api_queries = ApiQueries::with_installed(
             installed,
             Arc::clone(&runtime_model),
@@ -185,6 +207,7 @@ impl ApplicationServices {
             plugin,
             session_supervisor,
             session_factory,
+            membership,
             shutdown,
         );
 

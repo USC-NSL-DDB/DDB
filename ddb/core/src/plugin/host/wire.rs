@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout},
     sync::{oneshot, watch},
     time::timeout,
 };
@@ -108,12 +108,8 @@ impl Connection {
     ) -> Result<(Self, Registration)> {
         let dir = tempfile::tempdir()?;
         let program = artifact::install(&package.path, &package.sha256, dir.path())?;
-        let mut command = Command::new(program);
+        let mut command = super::isolated(&program, dir.path());
         command
-            .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
             .process_group(0)
             .kill_on_drop(true)
             .stdin(Stdio::piped())

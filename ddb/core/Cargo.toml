@@ -18,6 +18,7 @@ name = "ddb"
 path = "src/main.rs"
 
 [dependencies]
+ddb-api-client = { path = "../api-client" }
 ddb-config = { path = "../config" }
 ddb-api-types = { path = "../api-types" }
 ddb-source-workspace = { path = "../source-workspace" }
@@ -78,6 +79,5 @@ quanta = "0.12.6"
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 ddb-api-conformance = { path = "../api-conformance" }
-ddb-api-client = { path = "../api-client" }
 ddb-sample-extension = { path = "../examples/extensions/sample-extension" }
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "json", "rustls-tls"] }

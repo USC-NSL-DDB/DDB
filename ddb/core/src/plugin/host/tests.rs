@@ -65,6 +65,9 @@ fn package(path: &std::path::Path, peer: &str) -> Package {
     Package {
         id: "example.probe".into(),
         path: path.into(),
+        roles: default_roles(),
+        attach: None,
+        settings: Default::default(),
         sha256: format!("{:x}", Sha256::digest(peer)),
         services: BTreeSet::from([Service::ListFrames]),
     }
