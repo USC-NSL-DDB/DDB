@@ -1350,31 +1350,52 @@ async fn shutdown_interrupts_projector_backpressure() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn continue_acknowledgment_does_not_overwrite_a_newer_native_stop() {
+struct GdbExecution {
+    service: crate::cmd_flow::execution::ExecutionService,
+    model: Arc<RuntimeModel>,
+    requests: flume::Receiver<TransportRequest>,
+    events: flume::Sender<TransportEvent>,
+    handle: SessionHandle,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl GdbExecution {
+    fn stdout(&self, bytes: &'static [u8]) {
+        self.events
+            .try_send(TransportEvent::Stdout(Bytes::from_static(bytes)))
+            .unwrap();
+    }
+
+    async fn send_signal(&self) -> Result<crate::cmd_flow::CommandOutcome> {
+        self.service
+            .send_signal("-send-signal SIGKILL --session 1".try_into()?)
+            .await
+    }
+
+    async fn acknowledge_interrupt(&self) {
+        let (interrupt, written) = receive_write(&self.requests).await;
+        assert_eq!(interrupt.trim(), "1-exec-interrupt");
+        written.send(Ok(())).unwrap();
+        self.stdout(b"1^done\n");
+    }
+}
+
+async fn gdb_execution(status: crate::state::ThreadStatus) -> GdbExecution {
     use crate::{
         cmd_flow::{
-            api::CommandExecutor,
-            execution::ExecutionService,
-            input::ParsedInputCmd,
-            router::{Router, Target},
+            api::CommandExecutor, execution::ExecutionService, router::Router,
             transaction::TransactionCoordinator,
         },
         common::Config,
         debugger::gdb::backend::GdbBackend,
         feature::{proclet_query::ProcletQueryService, proclet_restore::ProcletRestorationMgr},
         plugin::resolve_framework_plugin,
-        state::ThreadStatus,
     };
     let model = RuntimeModel::new();
     model.register_session(1, "fixture", None).await;
     model.register_thread_group(1, "i1").await.unwrap();
     model.register_thread(1, 1, "i1").await.unwrap();
-    model
-        .update_thread_statuses(1, &[1], ThreadStatus::STOPPED)
-        .await
-        .unwrap();
-    let before = model.thread_snapshots_for_sessions(&[1]).await[0].execution_revision;
+    model.update_thread_statuses(1, &[1], status).await.unwrap();
     let reducer = DebuggerEventReducer::new(
         model.clone(),
         BreakpointEventPublisher::new(
@@ -1405,6 +1426,60 @@ async fn continue_acknowledgment_does_not_overwrite_a_newer_native_stop() {
         TransactionCoordinator::new(model.clone(), router),
         Arc::new(GdbBackend),
     );
+    GdbExecution {
+        service,
+        model,
+        requests,
+        events,
+        handle,
+        task,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn signal_waits_for_the_native_stop_after_interrupt_acknowledgment() {
+    let fixture = gdb_execution(crate::state::ThreadStatus::RUNNING).await;
+    let (signal, ()) = tokio::join!(fixture.send_signal(), async {
+        fixture.acknowledge_interrupt().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            fixture.requests.is_empty(),
+            "GDB still has a running thread"
+        );
+        fixture.stdout(NEW_STOP);
+        let (delivery, written) = receive_write(&fixture.requests).await;
+        assert!(delivery.contains("signal SIGKILL"));
+        written.send(Ok(())).unwrap();
+        fixture.stdout(b"2^done\n");
+    });
+    signal.unwrap();
+    stop(&fixture.handle, fixture.task).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn signal_is_not_delivered_if_the_interrupt_never_stops_the_target() {
+    let fixture = gdb_execution(crate::state::ThreadStatus::RUNNING).await;
+    let (signal, ()) = tokio::join!(fixture.send_signal(), fixture.acknowledge_interrupt());
+    assert!(signal.is_err());
+    assert!(fixture.requests.is_empty());
+    stop(&fixture.handle, fixture.task).await;
+}
+
+#[tokio::test]
+async fn continue_acknowledgment_does_not_overwrite_a_newer_native_stop() {
+    use crate::{
+        cmd_flow::{input::ParsedInputCmd, router::Target},
+        state::ThreadStatus,
+    };
+    let GdbExecution {
+        service,
+        model,
+        requests,
+        events,
+        handle,
+        task,
+    } = gdb_execution(ThreadStatus::STOPPED).await;
+    let before = model.thread_snapshots_for_sessions(&[1]).await[0].execution_revision;
     let continuation = tokio::spawn(async move {
         service
             .continue_command(ParsedInputCmd {
