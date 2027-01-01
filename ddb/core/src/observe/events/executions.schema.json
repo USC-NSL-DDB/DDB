@@ -1,0 +1,63 @@
+{
+  "type": "object",
+  "required": ["status", "evicted", "gaps", "records"],
+  "properties": {
+    "status": {"enum": ["waiting", "live", "ended", "failed"]},
+    "evicted": {"type": "integer", "minimum": 0},
+    "gaps": {"type": "integer", "minimum": 0},
+    "records": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "required": ["event", "received_ms", "gap", "filtered"],
+        "properties": {
+          "received_ms": {"type": "integer", "minimum": 0},
+          "gap": {"type": "integer", "minimum": 0},
+          "filtered": {"type": "boolean"},
+          "event": {
+            "type": "object",
+            "required": ["version", "provider", "epoch", "seq", "kind", "target", "context", "values"],
+            "properties": {
+              "version": {"const": 1},
+              "provider": {"type": "string"},
+              "epoch": {"type": "string"},
+              "seq": {"type": "integer", "minimum": 1},
+              "kind": {"type": "string"},
+              "target": {"type": "string"},
+              "context": {"type": "string"},
+              "values": {"type": "object"},
+              "trace": {"type": "string"},
+              "occurred_ms": {"type": "integer", "minimum": 0},
+              "key": {"type": "string"},
+              "binding": {
+                "type": "object",
+                "required": ["server", "session", "thread", "stop"],
+                "properties": {
+                  "server": {"type": "string"},
+                  "session": {"type": "string"},
+                  "thread": {"type": "string"},
+                  "stop": {"type": "string"}
+                }
+              },
+              "links": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "required": ["kind", "to", "evidence"],
+                  "properties": {
+                    "kind": {"type": "string"},
+                    "to": {"type": "string"},
+                    "evidence": {"enum": ["observed", "inferred"]},
+                    "expires_ms": {"type": "integer", "minimum": 0}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

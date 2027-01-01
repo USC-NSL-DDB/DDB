@@ -13,6 +13,7 @@ mod global;
 mod launcher_dispatch;
 mod logging;
 mod notification;
+mod observe;
 mod plugin;
 mod session;
 mod setup;
@@ -59,6 +60,26 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Follow(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "follow does not take a configuration path"
+            );
+            observe::events::follow::run(options).await
+        }
+        Some(Command::Events(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "events does not take a configuration path"
+            );
+            observe::events::run(options).await
+        }
+        Some(Command::Observe(options)) => {
+            if args.config.is_some() {
+                anyhow::bail!("observe does not take a root configuration path");
+            }
+            observe::run(options).await
+        }
         Some(Command::Plugin(arg::PluginCommand::Install {
             source,
             sha256,
@@ -147,6 +168,7 @@ async fn run_backend_inner(
     if let Some(reporter) = &startup.reporter {
         reporter.set_phase("config_validation");
     }
+    observe::follow::validate(&config)?;
     for (index, session) in config.static_sessions.iter().enumerate() {
         session::factory::validate_static_session_config(config.as_ref(), session)
             .with_context(|| format!("invalid StaticSessions[{index}]"))?;

@@ -8,7 +8,7 @@ _ddb() {
         --config|--ddb-path|--backend-log|--api-auth-token-file|--startup-report)
             COMPREPLY=( $(compgen -f -- "${current}") ); return ;;
     esac
-    COMPREPLY=( $(compgen -W "serve tui launch attach connect --help --version --config --console-log" -- "${current}") )
+    COMPREPLY=( $(compgen -W "serve tui launch attach connect observe events follow plugin --help --version --config --console-log" -- "${current}") )
 }
 
 _ddb_tui() {
