@@ -4,6 +4,7 @@ use std::{
     io::Write,
     net::Ipv4Addr,
     path::Path,
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -112,10 +113,10 @@ pub struct MqttPayload {
     pub user_data: Option<HashMap<String, String>>,
 }
 
-impl TryFrom<&str> for MqttPayload {
-    type Error = anyhow::Error;
+impl FromStr for MqttPayload {
+    type Err = anyhow::Error;
 
-    fn try_from(payload: &str) -> Result<Self> {
+    fn from_str(payload: &str) -> Result<Self> {
         let mut parts = payload.split(':');
         let ip_raw = parts
             .next()
@@ -238,7 +239,7 @@ impl DiscoveryMessageProducer for MqttProducer {
                 while let Ok(event) = event_rx.recv_async().await {
                     if let Event::Incoming(Packet::Publish(publish)) = event {
                         if let Ok(payload_str) = std::str::from_utf8(&publish.payload) {
-                            let mqtt_payload = match MqttPayload::try_from(payload_str) {
+                            let mqtt_payload = match payload_str.parse::<MqttPayload>() {
                                 Ok(payload) => payload,
                                 Err(error) => {
                                     debug!(
@@ -309,7 +310,9 @@ mod tests {
             u32::from(ip)
         );
 
-        let parsed = MqttPayload::try_from(payload.as_str()).expect("payload should be valid");
+        let parsed = payload
+            .parse::<MqttPayload>()
+            .expect("payload should be valid");
 
         assert_eq!(parsed.ip, ip);
         assert_eq!(parsed.tag, "10.0.0.5:-42");
@@ -339,7 +342,9 @@ mod tests {
         let ip = Ipv4Addr::new(127, 0, 0, 1);
         let payload = format!("{}:ignored:9", u32::from(ip));
 
-        let parsed = MqttPayload::try_from(payload.as_str()).expect("payload should be valid");
+        let parsed = payload
+            .parse::<MqttPayload>()
+            .expect("payload should be valid");
 
         assert_eq!(parsed.ip, ip);
         assert_eq!(parsed.tag, "127.0.0.1:-9");
@@ -351,14 +356,15 @@ mod tests {
 
     #[test]
     fn mqtt_payload_rejects_missing_and_invalid_required_fields() {
-        assert!(MqttPayload::try_from("1:missing-pid").is_err());
-        assert!(MqttPayload::try_from("not-an-ip:ignored:42").is_err());
-        assert!(MqttPayload::try_from("1:ignored:not-a-pid").is_err());
+        assert!("1:missing-pid".parse::<MqttPayload>().is_err());
+        assert!("not-an-ip:ignored:42".parse::<MqttPayload>().is_err());
+        assert!("1:ignored:not-a-pid".parse::<MqttPayload>().is_err());
     }
 
     #[test]
     fn mqtt_payload_accepts_user_data_without_an_identifier() {
-        let parsed = MqttPayload::try_from("2130706433:ignored:9:{role=leader}")
+        let parsed = "2130706433:ignored:9:{role=leader}"
+            .parse::<MqttPayload>()
             .expect("payload should be valid");
 
         assert!(parsed.hash.is_empty());
