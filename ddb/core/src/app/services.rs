@@ -202,6 +202,9 @@ impl ApplicationServices {
             Arc::clone(&plugin),
             event_reducer,
         );
+        if let Some(coordination) = config.conf.coordination.clone() {
+            crate::barrier::start(coordination, shutdown.clone())?;
+        }
         let debugger_manager = DbgManager::new(
             Arc::clone(&config),
             plugin,

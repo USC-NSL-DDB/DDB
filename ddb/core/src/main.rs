@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod arg;
+mod barrier;
 mod cmd_flow;
 mod common;
 mod connection;
