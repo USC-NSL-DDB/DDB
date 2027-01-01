@@ -386,11 +386,20 @@ class ProcessMonitor(object):
         if process and process.IsValid():
             self._publish_state(process, process.GetState())
 
-    def poll(self):
+    def poll(self, *, wait_for_resume=False):
+        previous = (self._last_state, self._last_stop_id)
         while self.running:
             event = lldb.SBEvent()
             if not self.listener.GetNextEvent(event):
-                break
+                # Async Continue can return before LLDB queues Running. Wait
+                # once before acknowledging it, unless a new stop or exit
+                # already arrived. Drain subsequent events in native order.
+                if not wait_for_resume or previous != (self._last_state, self._last_stop_id):
+                    break
+                wait_for_resume = False
+                if not self.listener.WaitForEvent(1, event):
+                    self.snapshot()
+                    break
             if not lldb.SBProcess.EventIsProcessEvent(event):
                 continue
             process = lldb.SBProcess.GetProcessFromEvent(event)
@@ -445,7 +454,7 @@ class ProcessMonitor(object):
             )
             self._group_started = True
 
-    def _sync_threads(self, process):
+    def _sync_threads(self, process, state):
         current = set()
         for index in range(process.GetNumThreads()):
             thread = process.GetThreadAtIndex(index)
@@ -456,6 +465,10 @@ class ProcessMonitor(object):
                     "thread-created",
                     {"id": _text(thread_id), "group-id": GROUP_ID},
                 )
+        # LLDB can expose an empty or partial list while the inferior runs.
+        # Discover new threads now, but reconcile exits at the next stop.
+        if state in (lldb.eStateRunning, lldb.eStateStepping):
+            current.update(self._threads)
         for thread_id in sorted(self._threads - current):
             self.emitter.event(
                 "thread-exited",
@@ -476,7 +489,7 @@ class ProcessMonitor(object):
                 # instead of publishing a pause that Continue cannot resume.
                 if not thread or not thread.IsValid() or process.GetState() != state:
                     return
-            self._sync_threads(process)
+            self._sync_threads(process, state)
             stop_id = process.GetStopID() if state == lldb.eStateStopped else None
             if state == self._last_state and (
                 state != lldb.eStateStopped or stop_id == self._last_stop_id
@@ -644,8 +657,10 @@ class Bridge(object):
                 token = int(request["id"])
                 command = request["command"]
                 thread_id = request.get("thread_id")
+                self._reply_before_poll = False
                 message, payload = self.execute(command, thread_id)
-                self.monitor.poll()
+                if not self._reply_before_poll:
+                    self.monitor.poll()
                 self.emitter.result(token, message, payload)
                 if not self.running:
                     # DDB owns this dedicated LLDB process. Native shutdown and
@@ -839,11 +854,17 @@ class Bridge(object):
         self.monitor.snapshot(process)
         return "running", {}
 
-    def _continue(self, _arguments):
-        error = self._process().Continue()
+    def _continue(self, _arguments, *, record_time=False):
+        process = self._process()
+        if process.GetState() in (lldb.eStateRunning, lldb.eStateStepping):
+            self.monitor.snapshot(process)
+            return "running", {}
+        faketime = self._sync_faketime() if record_time else None
+        error = process.Continue()
         if error.Fail():
             raise RuntimeError(_error_text(error))
-        return "running", {}
+        self.monitor.poll(wait_for_resume=True)
+        return "running", {"faketime": faketime} if faketime is not None else {}
 
     def _signal(self, arguments):
         if len(arguments) != 1:
@@ -969,11 +990,7 @@ class Bridge(object):
         return new_entry
 
     def _record_time_and_continue(self, arguments):
-        faketime = self._sync_faketime()
-        message, payload = self._continue(arguments)
-        if faketime is not None:
-            payload["faketime"] = faketime
-        return message, payload
+        return self._continue(arguments, record_time=True)
 
     def _record_time_and_next(self, arguments):
         faketime = self._sync_faketime()
@@ -1911,6 +1928,9 @@ class Bridge(object):
         error = self._process().Kill()
         if error.Fail():
             raise RuntimeError(_error_text(error))
+        # An exit event retires the session and can close the transport.
+        # Publish the kill result first. The next loop polls before reading.
+        self._reply_before_poll = True
         return "done", {}
 
     def _shutdown(self, arguments):

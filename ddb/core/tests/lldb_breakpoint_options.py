@@ -1,5 +1,6 @@
 """Exercise LLDB bridge option handling without requiring an LLDB installation."""
 import importlib.util
+import io
 from pathlib import Path
 import sys
 import types
@@ -148,6 +149,8 @@ class ProcessMonitorTest(unittest.TestCase):
             eStateRunning=6,
             eStateStepping=7,
             eStateCrashed=8,
+            eStateDetached=9,
+            eStateExited=10,
             eStateSuspended=11,
             create=True,
         )
@@ -165,6 +168,43 @@ class ProcessMonitorTest(unittest.TestCase):
         self.thread.IsValid.return_value = False
         self.process.GetSelectedThread.return_value = self.thread
         self.process.GetThreadAtIndex.return_value = self.thread
+
+    def test_kill_reply_precedes_session_exit(self):
+        api = bridge_module.lldb.SBProcess
+        api.EventIsProcessEvent.return_value = True
+        api.GetProcessFromEvent.return_value = self.process
+        api.GetRestartedFromEvent.return_value = False
+        api.GetStateFromEvent.return_value = 10
+        self.process.GetExitStatus.return_value = 9
+        self.process.GetUnixSignals.return_value.GetSignalNumberFromName.return_value = 9
+        self.process.Kill.return_value.Fail.return_value = False
+        self.monitor.listener.GetNextEvent.side_effect = [False, True, False, False]
+        bridge = bridge_module.Bridge(Mock(), "a" * 32)
+        bridge.monitor = self.monitor
+        bridge.emitter = self.emitter
+        bridge._process = Mock(return_value=self.process)
+        request = '{"id":7,"command":"-exec-signal SIGKILL"}\n'
+        with patch.object(sys, "stdin", io.StringIO(request)):
+            bridge.serve()
+        self.process.Kill.assert_called_once()
+        calls = self.emitter.mock_calls
+        reply = calls.index(unittest.mock.call.result(7, "done", {}))
+        exit_event = calls.index(unittest.mock.call.event(
+            "stopped", {"reason": "exited", "stopped-threads": "all"}
+        ))
+        self.assertLess(reply, exit_event)
+
+    def test_rejected_kill_reports_the_native_error(self):
+        bridge = bridge_module.Bridge(Mock(), "a" * 32)
+        bridge.monitor = self.monitor
+        bridge.emitter = self.emitter
+        bridge._process = Mock(return_value=self.process)
+        self.process.Kill.return_value.Fail.return_value = True
+        self.process.Kill.return_value.GetCString.return_value = "kill rejected"
+        self.monitor.listener.GetNextEvent.return_value = False
+        with patch.object(sys, "stdin", io.StringIO('{"id":7,"command":"-exec-signal 9"}\n')):
+            bridge.serve()
+        self.emitter.result.assert_called_once_with(7, "error", {"msg": "kill rejected"})
 
     def test_launch_snapshot_waits_for_an_inspectable_stop(self):
         self.monitor.snapshot(self.process)
@@ -185,6 +225,39 @@ class ProcessMonitorTest(unittest.TestCase):
         self.monitor._publish_state(self.process, 5)
         self.emitter.event.assert_not_called()
         self.assertIsNone(self.monitor.pause_started_ns)
+
+    def test_continue_publishes_delayed_running_and_drains_a_fast_stop(self):
+        api = bridge_module.lldb.SBProcess
+        api.EventIsProcessEvent.return_value = True
+        api.GetProcessFromEvent.return_value = self.process
+        api.GetRestartedFromEvent.return_value = False
+        api.GetStateFromEvent.side_effect = [6, 5]
+        self.thread.IsValid.return_value = True
+        self.monitor.snapshot(self.process)
+        self.emitter.reset_mock()
+        self.process.GetStopID.return_value = 2
+        self.process.Continue.return_value.Fail.return_value = False
+        self.monitor.listener.GetNextEvent.side_effect = [False, True, False]
+        self.monitor.listener.WaitForEvent.return_value = True
+        bridge = object.__new__(bridge_module.Bridge)
+        bridge.monitor = self.monitor
+        bridge._process = Mock(return_value=self.process)
+        self.assertEqual(bridge._continue([]), ("running", {}))
+        self.assertEqual(
+            [event.args[0] for event in self.emitter.event.call_args_list],
+            ["running", "stopped"],
+        )
+        self.assertEqual(self.monitor._last_stop_id, 2)
+
+    def test_repeated_continue_does_not_touch_a_running_inferior(self):
+        self.process.GetState.return_value = 6
+        bridge = object.__new__(bridge_module.Bridge)
+        bridge.monitor = self.monitor
+        bridge._process = Mock(return_value=self.process)
+        bridge._sync_faketime = Mock()
+        self.assertEqual(bridge._record_time_and_continue([]), ("running", {}))
+        bridge._sync_faketime.assert_not_called()
+        self.process.Continue.assert_not_called()
 
     def test_temporary_breakpoint_deletion_follows_the_identified_stop(self):
         self.thread.IsValid.return_value = True
@@ -246,6 +319,29 @@ class ProcessMonitorTest(unittest.TestCase):
             call.args[0] == "thread-created"
             for call in self.emitter.event.call_args_list
         ), 1)
+
+    def test_resume_preserves_known_threads_until_the_next_stop(self):
+        del self.monitor._sync_threads  # Use the real thread reconciliation logic.
+        self.thread.IsValid.return_value = True
+        self.thread.GetIndexID.side_effect = [1, 2, 2]
+        self.process.GetNumThreads.side_effect = [1, 0, 1, 1]
+        for state in (5, 6, 7):  # Entry, running (empty), stepping (only a new thread).
+            self.process.GetState.return_value = state
+            self.monitor.snapshot(self.process)
+        self.assertEqual(self.monitor._threads, {1, 2})
+        self.assertEqual(
+            [event.args[0] for event in self.emitter.event.call_args_list],
+            ["thread-created", "stopped", "running", "thread-created", "running"],
+        )
+
+        self.emitter.reset_mock()
+        self.process.GetState.return_value = 5
+        self.process.GetStopID.return_value = 2
+        self.monitor.snapshot(self.process)
+        self.assertEqual(self.monitor._threads, {2})
+        self.assertEqual(self.emitter.event.call_args_list[0], unittest.mock.call(
+            "thread-exited", {"id": "1", "group-id": bridge_module.GROUP_ID}
+        ))
 
 
 class BreakpointOptionsTest(unittest.TestCase):

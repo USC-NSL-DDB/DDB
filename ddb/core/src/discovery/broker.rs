@@ -66,6 +66,38 @@ impl MosquittoBroker {
             child: None,
         }
     }
+
+    fn command(&mut self, broker_info: &BrokerInfo) -> Result<Command> {
+        let mut command = Command::new("mosquitto");
+        let config_path = broker_info
+            .broker_config
+            .as_ref()
+            .and_then(|config| config.config_path.as_ref());
+        match config_path {
+            Some(path) => {
+                command.arg("-c").arg(path);
+            }
+            // Mosquitto 2.x provides a local-only listener without needing
+            // permission to read a generated configuration in /tmp.
+            None if matches!(
+                broker_info.hostname.as_str(),
+                "127.0.0.1" | "::1" | "localhost"
+            ) =>
+            {
+                command.arg("-p").arg(broker_info.port.to_string());
+            }
+            None => {
+                let conf = format!(
+                    "listener {}\nallow_anonymous true\npersistence false\nlog_dest stderr\n",
+                    broker_info.port
+                );
+                let file = extract_embedded_file_content(conf.as_bytes())?;
+                command.arg("-c").arg(file.path());
+                self.temp_config_file = Some(file);
+            }
+        }
+        Ok(command)
+    }
 }
 
 impl MessageBroker for MosquittoBroker {
@@ -74,33 +106,9 @@ impl MessageBroker for MosquittoBroker {
         // Refuse an occupied listener instead of silently adopting another broker.
         let reservation = std::net::TcpListener::bind(("0.0.0.0", broker_info.port))
             .context("managed Mosquitto port is already occupied")?;
-        let config_path = broker_info
-            .broker_config
-            .as_ref()
-            .and_then(|brker_conf| brker_conf.config_path.as_ref());
-
-        let mqtt_conf_path = match config_path {
-            Some(path) => path.to_string(),
-            None => {
-                let conf = format!(
-                    "listener {}\nallow_anonymous true\npersistence false\nlog_dest stderr\n",
-                    broker_info.port
-                );
-                let temp_conf_file = extract_embedded_file_content(conf.as_bytes())?;
-                self.temp_config_file = Some(temp_conf_file);
-                self.temp_config_file
-                    .as_ref()
-                    .context("temporary broker config was not retained")?
-                    .path()
-                    .to_str()
-                    .context("temporary broker config path is not UTF-8")?
-                    .to_string()
-            }
-        };
-
+        let mut command = self.command(broker_info)?;
         drop(reservation);
-        let result = Command::new("mosquitto")
-            .args(["-c", &mqtt_conf_path])
+        let result = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -163,6 +171,39 @@ impl Drop for MosquittoBroker {
 #[cfg(all(test, unix))]
 mod mosquitto_tests {
     use super::*;
+
+    #[test]
+    fn local_listener_respects_explicit_configuration_and_keeps_remote_discovery() {
+        let mut broker = MosquittoBroker::new();
+        let mut info = BrokerInfo {
+            hostname: "127.0.0.1".into(),
+            port: 1883,
+            broker_config: None,
+        };
+        let command = broker.command(&info).unwrap();
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["-p", "1883"]);
+        assert!(broker.temp_config_file.is_none());
+
+        info.broker_config = Some(ManagedBrokerConfig {
+            config_path: Some("custom.conf".into()),
+            ..Default::default()
+        });
+        let command = broker.command(&info).unwrap();
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-c", "custom.conf"]
+        );
+
+        info.hostname = "broker.example".into();
+        info.broker_config = None;
+        let command = broker.command(&info).unwrap();
+        let path = broker.temp_config_file.as_ref().unwrap().path();
+        assert_eq!(command.get_args().nth(1), Some(path.as_os_str()));
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("listener 1883\n"));
+    }
+
     #[test]
     fn shutdown_only_terminates_the_owned_process_and_is_idempotent() {
         let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
