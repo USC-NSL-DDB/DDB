@@ -160,7 +160,9 @@ impl Drop for GreeterDiscoveryFile {
 #[test]
 #[ignore = "requires DDB_GREETER_WORKSPACE, instrumented greeters, GDB, libstdc++ printers, ddb_runapp and Mosquitto"]
 fn greeter_auto_attach_single_config_managed_terminal_workflow() {
-    let _guard = REAL_DEBUGGER_LOCK.lock().unwrap();
+    let _guard = REAL_DEBUGGER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let discovery = GreeterDiscoveryFile::claim();
     let workspace = PathBuf::from(
         std::env::var_os("DDB_GREETER_WORKSPACE").expect("set DDB_GREETER_WORKSPACE"),
@@ -244,7 +246,7 @@ fn greeter_auto_attach_single_config_managed_terminal_workflow() {
     };
     let _server = spawn_app("server", format!("--port={app_port}"));
     tui.wait_for_current_frame(|screen| screen.contains("1 sessions"));
-    tui.click_topology_thread("tui-server");
+    tui.select_attached_greeter("tui-server");
     let server_source = workspace.join("greeter_server.cc");
     let server_line = fs::read_to_string(&server_source)
         .unwrap()
@@ -282,7 +284,7 @@ fn greeter_auto_attach_single_config_managed_terminal_workflow() {
     }
     let _client = spawn_app("client", format!("--target=127.0.0.1:{app_port}"));
     tui.wait_for_current_frame(|screen| screen.contains("2 sessions · 2 groups"));
-    tui.click_topology_thread("tui-client");
+    tui.select_attached_greeter("tui-client");
     // Continue the attached client. The server's native RPC breakpoint must hit.
     tui.send(b"\x1b[15~");
     tui.wait_for_current_frame(|screen| screen.contains("[1 hit]"));
@@ -367,7 +369,9 @@ enum GreeterWorkflow {
 }
 
 fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
-    let _guard = REAL_DEBUGGER_LOCK.lock().unwrap();
+    let _guard = REAL_DEBUGGER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let workspace = PathBuf::from(
         std::env::var_os("DDB_GREETER_WORKSPACE").expect("set DDB_GREETER_WORKSPACE"),
     );
@@ -376,26 +380,32 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     let reserved = TcpListener::bind(("127.0.0.1", broker_port))
         .expect("discovery port is occupied; do not disturb an existing broker");
     let directory = tempfile::tempdir().unwrap();
-    let broker_config = directory.path().join("mosquitto.conf");
-    fs::write(
-        &broker_config,
-        format!("listener {broker_port} 127.0.0.1\nallow_anonymous true\npersistence false\n"),
-    )
-    .unwrap();
+    // Mosquitto 2.x defaults to a local-only listener with -p. This avoids
+    // asking a confined broker to open a config in the test's temp directory.
     drop(reserved);
     let mut broker = OwnedBrokerProcess(
         Command::new("mosquitto")
-            .arg("-c")
-            .arg(&broker_config)
+            .arg("-p")
+            .arg(broker_port.to_string())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let deadline = Instant::now() + TIMEOUT;
-    while std::net::TcpStream::connect(("127.0.0.1", broker_port)).is_err() {
-        assert!(broker.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline, "broker did not start");
+    loop {
+        if let Some(status) = broker.0.try_wait().unwrap() {
+            let stderr = std::io::read_to_string(broker.0.stderr.take().unwrap()).unwrap();
+            panic!("Mosquitto exited before listening on port {broker_port} ({status}):\n{stderr}");
+        }
+        if std::net::TcpStream::connect(("127.0.0.1", broker_port)).is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Mosquitto did not listen on port {broker_port}"
+        );
         thread::sleep(POLL);
     }
     let port = reserve_port();
@@ -441,7 +451,7 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     };
     let _server = spawn_app("server", format!("--port={app_port}"));
     ddb.wait_for_snapshot(|s| s.sessions.len() == 1 && !s.threads.is_empty());
-    tui.click_topology_thread("tui-server");
+    tui.select_attached_greeter("tui-server");
     let server_source = workspace.join("greeter_server.cc");
     let server_line = fs::read_to_string(&server_source)
         .unwrap()
@@ -490,7 +500,7 @@ fn greeter_auto_attach_terminal_workflow(workflow: GreeterWorkflow) {
     // rendered membership before scanning: the client sorts above the server
     // and would otherwise be inserted behind an already advancing search.
     tui.wait_for_current_frame(|frame| frame.contains("2 sessions · 2 groups"));
-    tui.click_topology_thread("tui-client");
+    tui.select_attached_greeter("tui-client");
     let client_source = workspace.join("greeter_client.cc");
     let client_line = fs::read_to_string(&client_source)
         .unwrap()
@@ -3680,6 +3690,17 @@ impl Tui {
         self.wait_for("DDB Timeline");
         self.send(b"\x1b3");
         self
+    }
+
+    fn select_attached_greeter(&mut self, session_label: &str) {
+        self.click_topology_thread(session_label);
+        // A thread can appear before the attach stop takes focus. Wait for
+        // its trigger marker so that stop cannot redirect manual navigation.
+        self.wait_for_current_frame(|screen| {
+            topology_thread_row(screen, session_label)
+                .and_then(|row| screen.lines().nth(row - 1))
+                .is_some_and(|line| line.chars().take(33).any(|ch| ch == '!'))
+        });
     }
 
     fn click_topology_thread(&mut self, session_label: &str) {
