@@ -17,7 +17,7 @@ use tokio::{
 
 pub(crate) mod events;
 pub(crate) mod follow;
-pub(crate) mod panel;
+pub(crate) mod publication;
 mod provider;
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
