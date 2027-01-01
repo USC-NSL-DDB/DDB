@@ -13,4 +13,6 @@ prost-types = "=0.14.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.15.0"
+# tonic-prost-build accepts any 0.14.x generator. Pin its emitted service stubs too.
+tonic-build = { version = "=0.14.3", default-features = false }
 tonic-prost-build = "=0.14.3"

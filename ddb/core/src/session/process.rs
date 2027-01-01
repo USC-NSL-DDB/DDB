@@ -87,6 +87,7 @@ impl SessionProcess {
 
         let bootstrap = match &self.request.mode {
             SessionMode::Remote(SessionStart::Attach(_))
+            | SessionMode::Local(SessionStart::GdbPipe { .. })
             | SessionMode::Local(SessionStart::Attach(_)) => backend.build_remote_attach_commands(
                 config,
                 &self.request,
@@ -102,6 +103,9 @@ impl SessionProcess {
                     &plugin_bootstrap,
                     &context,
                 )?,
+            SessionMode::Remote(SessionStart::GdbPipe { .. }) => {
+                anyhow::bail!("GDB pipe transport requires a local debugger")
+            }
             SessionMode::Remote(SessionStart::Binary { .. }) => {
                 anyhow::bail!("remote binary launch is not implemented")
             }

@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum SessionTerminationCause {
+    ProviderDeparture,
     ProtocolExit { reasons: Vec<String> },
     ProtocolFault { message: String },
     TransportExited { status: Option<u32> },

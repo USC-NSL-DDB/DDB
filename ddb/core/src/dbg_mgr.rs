@@ -201,7 +201,16 @@ impl DbgManager {
 
     pub async fn start(self: &Arc<Self>) -> Result<()> {
         self.supervisor.start().await?;
-        if self.config.service_discovery.is_some() {
+        if let Some(path) = &self.config.conf.follow_provider {
+            let task = crate::observe::follow::spawn(
+                path.clone(),
+                self.config.clone(),
+                self.factory.clone(),
+                self.supervisor.clone(),
+                self.shutdown.clone(),
+            );
+            self.admission_task.lock().await.replace(task);
+        } else if self.config.service_discovery.is_some() {
             info!("[Service Discovery]: ENABLED. INIT service discovery...");
             if let Some(policy) = self.init_discovery().await? {
                 let services = self
@@ -244,9 +253,17 @@ impl DbgManager {
                 error!(?error, "service discovery shutdown failed");
             }
         }
-        if let Some(task) = self.admission_task.lock().await.take() {
-            task.abort();
-            let _ = task.await;
+        if let Some(mut task) = self.admission_task.lock().await.take() {
+            // Let a pending admission transfer ownership or finish rolling back.
+            // Bound the grace period so a broken transport cannot block cleanup.
+            if self.config.conf.follow_provider.is_none()
+                || tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                    .await
+                    .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
         }
 
         self.supervisor.shutdown().await;
