@@ -77,6 +77,7 @@ fn package(path: &std::path::Path, peer: &str) -> Package {
         id: "example.probe".into(),
         protocol: 1,
         execution_tags: Default::default(),
+        read_inspections: Default::default(),
         path: path.into(),
         roles: default_roles(),
         attach: None,
@@ -451,4 +452,32 @@ async fn execution_subscription_needs_explicit_operator_scope_and_protocol() {
     }
     pkg.protocol = 1;
     assert!(super::load(&[pkg], &shutdown, &model).await.is_err());
+}
+
+#[tokio::test]
+async fn read_authority_needs_an_explicit_list_frames_contract_and_operator_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer");
+    let shutdown = ShutdownCtrl::new();
+    let peer = live_peer();
+    let mut pkg = package(&path, &peer);
+    pkg.protocol = 2;
+    pkg.read_inspections
+        .insert(PROVIDER.into(), BTreeSet::from(["inspect".into()]));
+    assert!(load(&[pkg.clone()], &shutdown).await.is_err());
+    let marked = peer
+        .replace("title=\"Inspect\"", "title=\"Inspect\",read_only=True")
+        .replace(
+            "id=\"ping\", services=[]",
+            "id=\"ping\", read_only=False, services=[]",
+        );
+    fs::write(&path, &marked).unwrap();
+    pkg.sha256 = format!("{:x}", Sha256::digest(&marked));
+    pkg.services.clear();
+    assert!(load(&[pkg.clone()], &shutdown).await.is_err());
+    pkg.services.insert(Service::ListFrames);
+    let invalid = marked.replace("services=[\"list_frames\"]", "services=[]");
+    fs::write(&path, &invalid).unwrap();
+    pkg.sha256 = format!("{:x}", Sha256::digest(&invalid));
+    assert!(load(&[pkg], &shutdown).await.is_err());
 }

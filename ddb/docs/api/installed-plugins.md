@@ -95,6 +95,50 @@ After admission, inspect terminal operation status for cancellation, timeout
 or provider failure. `CancelOperation` revokes pending inspection. A native
 read already dispatched can finish. DDB discards late results.
 
+## Authorize one inspection for read-only callers
+
+For protocol 2, a plugin author may declare a side-effect-free action with
+`Action("stack", "Read stack", request, response, inspect, ("list_frames",), read_only=True)`.
+Use a request schema for application arguments alone. The operator must
+review the pinned executable and explicitly enable each such action.
+
+```yaml
+protocol: 2
+services: [list_frames]
+read_inspections:
+  org.example.demo.worker: [stack]
+```
+
+DDB rejects mismatched approval entries and read-only contracts with any
+other service set. Without operator approval the action requires control.
+The declaration cannot prevent trusted code from accessing external systems.
+Reserve approval for actions whose external behavior you have verified.
+Ordinary control actions and `CancelOperation` still require control authority.
+
+The HTTP and gRPC transports authenticate a reader for `InvokeExtensionAction`.
+The application then enforces the registered action's own `requiredScope`
+before admission. Inspect the descriptor in `GetCapabilities`. Provide the
+explicit thread target and idempotency key as before. Copy the server and
+execution version from that thread's `GetExecutionState` response.
+
+```python
+state = execution["executionState"]
+request["preconditions"] = {
+    "serverInstanceId": execution["context"]["serverInstanceId"],
+    "resourceVersion": {
+        "resourceId": state["executionStateId"],
+        "revision": state["revision"],
+    },
+}
+request["payload"]["payloadJson"] = "{}"  # if the schema accepts no arguments
+```
+
+Use exactly one source of stop identity. DDB rejects a typed version combined
+with a top-level `stop` field. Older packages can still use `payload.stop`
+on its own. The host validates the current session and exact thread stop,
+supplies `invocation.binding` to the v2 handler, rechecks every read and
+discards a stale result even if the same thread stops again.
+
 ## Protocol v1
 
 Use one UTF-8 JSON object per line on stdin and stdout, up to 65,536 bytes

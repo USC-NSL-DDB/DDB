@@ -47,7 +47,7 @@ export interface MethodMap {
   "DebuggerControlService.DeleteBreakpoint": { request: t.DeleteBreakpointRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "control" };
   "DebuggerControlService.ExecuteRawCommand": { request: t.ExecuteRawCommandRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "control" };
   "DebuggerControlService.RunDistributedBacktrace": { request: t.RunDistributedBacktraceRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "control" };
-  "DebuggerControlService.InvokeExtensionAction": { request: t.InvokeExtensionActionRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "control" };
+  "DebuggerControlService.InvokeExtensionAction": { request: t.InvokeExtensionActionRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "read" };
   "DebuggerControlService.CancelOperation": { request: t.CancelOperationRequest; response: t.OperationAdmissionResponse; serverStreaming: false; scope: "control" };
   "DdbAdminService.GetHealth": { request: t.GetHealthRequest; response: t.GetHealthResponse; serverStreaming: false; scope: null };
   "DdbAdminService.GetReadiness": { request: t.GetReadinessRequest; response: t.GetReadinessResponse; serverStreaming: false; scope: null };
@@ -108,7 +108,7 @@ export const METHODS = {
   "DebuggerControlService.DeleteBreakpoint": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/DeleteBreakpoint", serverStreaming: false, scope: "control" },
   "DebuggerControlService.ExecuteRawCommand": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/ExecuteRawCommand", serverStreaming: false, scope: "control" },
   "DebuggerControlService.RunDistributedBacktrace": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/RunDistributedBacktrace", serverStreaming: false, scope: "control" },
-  "DebuggerControlService.InvokeExtensionAction": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/InvokeExtensionAction", serverStreaming: false, scope: "control" },
+  "DebuggerControlService.InvokeExtensionAction": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/InvokeExtensionAction", serverStreaming: false, scope: "read" },
   "DebuggerControlService.CancelOperation": { path: "/api/v2/rpc/ddb.api.v2.DebuggerControlService/CancelOperation", serverStreaming: false, scope: "control" },
   "DdbAdminService.GetHealth": { path: "/api/v2/rpc/ddb.api.v2.DdbAdminService/GetHealth", serverStreaming: false, scope: null },
   "DdbAdminService.GetReadiness": { path: "/api/v2/rpc/ddb.api.v2.DdbAdminService/GetReadiness", serverStreaming: false, scope: null },

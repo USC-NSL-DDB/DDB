@@ -995,22 +995,44 @@ fn install_python_plugin(dir: &std::path::Path, entry: &str) -> (String, String)
 
 #[test]
 fn installed_package_can_call_back_during_a_public_action() {
+    exercise_inspection(false);
+}
+
+#[test]
+fn read_token_inspects_only_the_operator_approved_action_at_a_typed_stop() {
+    exercise_inspection(true);
+}
+
+fn exercise_inspection(live: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (path, sha) = install_python_plugin(
         dir.path(),
-        r#"
+        &(String::from(if live {
+            "live = True\n"
+        } else {
+            "live = False\n"
+        }) + r#"
 from ddb_plugin import Action, Provider, serve
 schema = {"type":"object"}
 def inspect(grant, payload):
+    if live:
+        assert payload == {}
+        assert grant.list_frames(1)["stop"] == grant.binding.stop
     return grant.list_frames(1)
-action = Action("stack","Stack",schema,schema,inspect,("list_frames",))
+def action(name):
+    return Action(name,name,schema,schema,inspect,("list_frames",),read_only=live)
 serve("lab.probe","1",[
-    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action,)),
+    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action('stack'), action('other'))),
     Provider("lab.probe.info","Info","Build metadata",schema,{"version":1}),
-])
-"#,
+],protocol=2 if live else 1)
+"#),
     );
-    let config = json!([{"id":"lab.probe","path":path,"sha256":sha,"services":["list_frames"]}]);
+    let mut config =
+        json!([{"id":"lab.probe","path":path,"sha256":sha,"services":["list_frames"]}]);
+    if live {
+        config[0]["protocol"] = json!(2);
+        config[0]["read_inspections"] = json!({"lab.probe.read":["stack"]});
+    }
     let mut ddb =
         DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
     ddb.wait_for_sessions_len(1);
@@ -1050,7 +1072,7 @@ serve("lab.probe","1",[
         state["executionStateId"].as_str().unwrap(),
         proto_u64(&state["revision"]).unwrap()
     );
-    let request = json!({
+    let mut request = json!({
         "context":{"idempotencyKey":"stack-read"},
         "extensionId":provider["extensionId"],"actionId":action["id"],"target":target,
         "payload":{"extensionId":provider["extensionId"],"schemaVersion":provider["version"],
@@ -1058,15 +1080,35 @@ serve("lab.probe","1",[
         "payloadJson":json!({"stop":stop}).to_string()}
     });
     let method = rpc("DebuggerControlService", "InvokeExtensionAction");
-    let (status, _) = ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN);
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, admission) =
-        ddb.api_post_json_with_bearer(&method, &request, V2_TEST_CONTROL_TOKEN);
+    let token = if live {
+        request["preconditions"] = json!({
+            "serverInstanceId":execution["context"]["serverInstanceId"],
+            "resourceVersion":{"resourceId":state["executionStateId"],"revision":state["revision"]}
+        });
+        request["payload"]["payloadJson"] = json!("{}");
+        let mut other = request.clone();
+        other["actionId"] = json!("other");
+        other["payload"]["schemaUri"] = provider["actions"][1]["requestSchemaUri"].clone();
+        assert_eq!(
+            ddb.api_post_json_with_bearer(&method, &other, V2_TEST_READ_TOKEN)
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        V2_TEST_READ_TOKEN
+    } else {
+        assert_eq!(
+            ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN)
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        V2_TEST_CONTROL_TOKEN
+    };
+    let (status, admission) = ddb.api_post_json_with_bearer(&method, &request, token);
     assert!(status.is_success(), "{admission}");
     let op = wait_for_terminal_operation(
         &ddb,
         admission["operation"]["operationId"].as_str().unwrap(),
-        V2_TEST_CONTROL_TOKEN,
+        token,
     );
     assert_eq!(op["state"], "OPERATION_STATE_COMPLETED", "{op}");
     let payload = &op["result"]["extensionAction"]["payload"];

@@ -277,12 +277,22 @@ impl ExtensionRegistry {
                 }
             }
             validate_declared_schemas(&descriptor, &registered_schemas)?;
-            let stopped_actions = descriptor
+            let stopped_actions: BTreeSet<_> = descriptor
                 .actions
                 .iter()
                 .filter(|action| provider.requires_stopped_thread(&action.id))
                 .map(|action| action.id.clone())
                 .collect();
+            if descriptor.actions.iter().any(|action| {
+                action.required_scope == PermissionScope::Read as i32
+                    && !stopped_actions.contains(&action.id)
+            }) {
+                return Err(invalid(
+                    &extension_id,
+                    "actions[].required_scope",
+                    "READ requires a pinned inspection",
+                ));
+            }
             entries.insert(
                 extension_id,
                 RegisteredExtension {
@@ -491,7 +501,7 @@ fn validate_descriptor(descriptor: &ExtensionDescriptor) -> Result<(), RegistryE
         return Err(invalid(
             id,
             "required_scopes",
-            "extension state currently requires exactly READ; actions declare CONTROL or ADMIN independently",
+            "extension state currently requires exactly READ; actions declare their own scope",
         ));
     }
     if descriptor.actions.len() > MAX_ACTIONS {
@@ -522,12 +532,12 @@ fn validate_descriptor(descriptor: &ExtensionDescriptor) -> Result<(), RegistryE
             .map_err(|_| invalid(id, "actions[].required_scope", "contains an unknown value"))?;
         if !matches!(
             required_scope,
-            PermissionScope::Control | PermissionScope::Admin
+            PermissionScope::Read | PermissionScope::Control | PermissionScope::Admin
         ) {
             return Err(invalid(
                 id,
                 "actions[].required_scope",
-                "must be CONTROL or ADMIN",
+                "must be READ, CONTROL or ADMIN",
             ));
         }
         validate_uri(
