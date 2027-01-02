@@ -58,27 +58,28 @@ impl SessionTransaction {
 
     /// An interrupt reply acknowledges the request. The native stop may arrive later.
     pub(crate) async fn wait_for_all_threads_stopped(&self) -> anyhow::Result<()> {
-        let sid = self.primary_sid;
-        // Subscribe before checking state so the stop cannot be lost between them.
-        let mut changes = self.model.subscribe_changes();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                match self.model.all_threads_stopped(sid).await {
-                    Some(true) if !self.model.global_thread_ids_for_session(sid).is_empty() => {
-                        return Ok(())
-                    }
-                    None => bail!("session {sid} disappeared during interrupt"),
-                    _ => {}
-                }
-                // A lagged receiver can still recheck the current state.
-                if matches!(changes.recv().await, Err(RecvError::Closed)) {
-                    bail!("session {sid} stopped reporting state during interrupt");
-                }
-            }
-        })
-        .await
-        .context("timed out waiting for debugger stop after interrupt")?
+        wait_for_stop(&self.model, self.primary_sid).await
     }
+}
+
+pub(super) async fn wait_for_stop(model: &RuntimeModel, sid: u64) -> anyhow::Result<()> {
+    // Subscribe before checking state so the stop cannot be lost between them.
+    let mut changes = model.subscribe_changes();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match model.all_threads_stopped(sid).await {
+                Some(true) if !model.global_thread_ids_for_session(sid).is_empty() => return Ok(()),
+                None => bail!("session {sid} disappeared during interrupt"),
+                _ => {}
+            }
+            // A lagged receiver can still recheck the current state.
+            if matches!(changes.recv().await, Err(RecvError::Closed)) {
+                bail!("session {sid} stopped reporting state during interrupt");
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for debugger stop after interrupt")?
 }
 
 #[derive(Clone)]

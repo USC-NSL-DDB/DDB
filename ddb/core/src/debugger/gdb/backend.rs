@@ -217,6 +217,12 @@ impl DebuggerBackend for GdbBackend {
                 builder.add(GdbCmd::TargetAttach(*pid));
             }
             SessionMode::Local(SessionStart::GdbPipe { argv, symbols }) => {
+                // GDB's default all-stop remote transport cannot detach while
+                // the inferior is running. Keep all-stop semantics for users
+                // while allowing gdbserver to process requests during a run.
+                builder.add(GdbCmd::ConsoleExec(
+                    "maintenance set target-non-stop on".into(),
+                ));
                 if !symbols.is_empty() {
                     builder.add(GdbCmd::FileExecAndSym(symbols.clone()));
                 }
@@ -330,6 +336,10 @@ mod tests {
             .position(|s| s.contains("target remote"))
             .unwrap();
         assert!(plan.commands[pos - 1].contains("-file-exec-and-symbols"));
+        assert!(plan.commands[..pos]
+            .iter()
+            .any(|s| s.contains("maintenance set target-non-stop on")));
+        assert!(!plan.commands.iter().any(|s| s.contains("set non-stop on")));
         let command: String = serde_json::from_str(
             plan.commands[pos]
                 .trim()
@@ -384,6 +394,7 @@ mod tests {
                     .position(|command| command.contains(needle))
                     .unwrap()
             };
+            assert!(!plan.commands.iter().any(|s| s.contains("target-non-stop")));
             assert!(
                 index(if launch {
                     "-file-exec-and-symbols"

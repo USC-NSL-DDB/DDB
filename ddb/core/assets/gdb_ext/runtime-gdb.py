@@ -1183,20 +1183,17 @@ class InterruptIfRunningMICommand(gdb.MICommand):
         #   1. all stop mode is used.
         #   2. only one inferior (process) is being debugged.
         try:
-            inferiors = gdb.selected_inferior()
-            if not inferiors:
-                return {"message": "No inferior found"}
-            threads = inferiors.threads()
-            running = (
-                threads[0].is_running() if (threads and len(threads) > 0) else False
-            )
-            if running:
+            inferior = gdb.selected_inferior()
+            if not inferior:
+                raise gdb.GdbError("No inferior found")
+            if any(thread.is_running() for thread in inferior.threads()):
                 result = gdb.execute_mi("-exec-interrupt", *arguments)
-                return {"message": "Interrupted", "result": result}
+                return {"message": "Interrupt requested", "result": result}
             else:
                 return {"message": "Process not running, no interrupt sent"}
-        except Exception as e:
-            return {"error": str(e)}
+        except gdb.error as exc:
+            # A returned dict would encode the error as a successful MI reply.
+            raise gdb.GdbError(str(exc)) from exc
 
 
 def find_environ_ptr():
