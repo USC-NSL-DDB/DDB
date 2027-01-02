@@ -1523,6 +1523,13 @@ impl DdbApplicationService {
                 "debugger command timed out",
                 true,
             )
+        } else if !report.failures().is_empty()
+            && report
+                .failures()
+                .iter()
+                .all(|f| f.kind() == SessionCommandFailureKind::BreakpointInsertionFailed)
+        {
+            (DdbErrorCode::BackendFailed, INSERTION_FAILED, false)
         } else if failures_are_evaluation_rejections {
             (DdbErrorCode::BackendFailed, EVALUATION_UNAVAILABLE, false)
         } else {
@@ -2608,6 +2615,7 @@ fn missing_target_completion_report(
     })
 }
 
+const INSERTION_FAILED: &str = "Resume failed because GDB could not insert a breakpoint. Remove the breakpoint before continuing.";
 const EVALUATION_UNAVAILABLE: &str = "Cannot evaluate this expression in the selected frame";
 
 fn command_target_error(
@@ -2635,6 +2643,9 @@ fn command_target_error(
             if matches!(projection, CompletionProjection::Evaluation { .. }) =>
         {
             ApplicationError::backend(EVALUATION_UNAVAILABLE)
+        }
+        SessionCommandFailureKind::BreakpointInsertionFailed => {
+            ApplicationError::backend(INSERTION_FAILED)
         }
         SessionCommandFailureKind::DebuggerRejected => ApplicationError::new(
             DdbErrorCode::BackendFailed,

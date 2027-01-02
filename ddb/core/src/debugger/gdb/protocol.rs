@@ -13,6 +13,101 @@ use super::parser::{normalize_dict, GdbParser};
 #[derive(Debug, Default)]
 pub struct GdbMiProtocol {
     buffer: BytesMut,
+    remote: bool,
+    resume: Option<Resume>,
+}
+
+// Remote GDB can emit N^running, *running and then N^error before the
+// same MI prompt. The error has no compensating *stopped notification.
+#[derive(Debug)]
+struct Resume {
+    token: u64,
+    result: ProtocolRecord,
+    events: Vec<ProtocolRecord>,
+    insertion_failed: bool,
+}
+
+impl GdbMiProtocol {
+    pub(super) fn new(remote: bool) -> Self {
+        Self {
+            remote,
+            ..Self::default()
+        }
+    }
+
+    fn confirm(&mut self, out: &mut Vec<ProtocolRecord>) {
+        if let Some(resume) = self.resume.take() {
+            // Apply transitions before completing the waiting command.
+            out.extend(resume.events);
+            out.push(resume.result);
+        }
+    }
+
+    fn remote_record(
+        &mut self,
+        mut record: ProtocolRecord,
+        out: &mut Vec<ProtocolRecord>,
+    ) -> Result<()> {
+        if let Some(pending) = &mut self.resume {
+            match &mut record {
+                ProtocolRecord::Event { message, .. } if message == "running" => {
+                    anyhow::ensure!(
+                        pending.events.len() < 4096,
+                        "too many pending GDB transitions"
+                    );
+                    pending.events.push(record);
+                    return Ok(());
+                }
+                ProtocolRecord::Stream {
+                    kind: StreamKind::Log,
+                    message,
+                } => {
+                    pending.insertion_failed |= message.contains("Cannot insert breakpoint");
+                }
+                ProtocolRecord::Result {
+                    token: Some(token),
+                    message,
+                    payload,
+                } if *token == pending.token && message == "error" => {
+                    if pending.insertion_failed {
+                        let fields = payload.get_or_insert_with(|| {
+                            crate::debugger::protocol::Dict(Default::default())
+                        });
+                        fields.insert(
+                            "ddb-error".into(),
+                            crate::debugger::protocol::Value::String("breakpoint-insertion".into()),
+                        );
+                    }
+                    self.resume = None;
+                }
+                ProtocolRecord::Event { message, .. }
+                    if message == "stopped" || message == "thread-group-exited" =>
+                {
+                    self.confirm(out)
+                }
+                ProtocolRecord::Result { .. } => self.confirm(out),
+                _ => {}
+            }
+        }
+        if let ProtocolRecord::Result {
+            token: Some(token),
+            message,
+            ..
+        } = &record
+        {
+            if message == "running" {
+                self.resume = Some(Resume {
+                    token: *token,
+                    result: record,
+                    events: Vec::new(),
+                    insertion_failed: false,
+                });
+                return Ok(());
+            }
+        }
+        out.push(record);
+        Ok(())
+    }
 }
 
 impl DebuggerProtocol for GdbMiProtocol {
@@ -37,6 +132,19 @@ impl DebuggerProtocol for GdbMiProtocol {
         let complete = self.buffer.split_to(last_newline + 1);
         let text = std::str::from_utf8(&complete).context("GDB/MI output is not valid UTF-8")?;
 
+        if self.remote {
+            let mut records = Vec::new();
+            for line in text.lines() {
+                if line.trim() == "(gdb)" {
+                    self.confirm(&mut records);
+                } else {
+                    for message in GdbParser::parse_multiple(line) {
+                        self.remote_record(normalize_message(message), &mut records)?;
+                    }
+                }
+            }
+            return Ok(records);
+        }
         Ok(GdbParser::parse_multiple(text)
             .into_iter()
             .map(normalize_message)
@@ -154,6 +262,46 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"-thread-select 4\n9-stack-list-frames\n")
         );
+    }
+
+    #[test]
+    fn remote_denial_discards_provisional_running_across_reads() {
+        let mut protocol = GdbMiProtocol::new(true);
+        let start = b"12^running\n*running,thread-id=\"all\"\n";
+        assert!(protocol
+            .push_stdout(Bytes::from_static(start))
+            .unwrap()
+            .is_empty());
+        let output = protocol
+            .push_stdout(Bytes::from_static(
+                b"&\"Cannot insert breakpoint 1.\\n\"\n12^error,msg=\"Command aborted.\"\n(gdb) \n",
+            ))
+            .unwrap();
+        assert!(matches!(&output[..], [ProtocolRecord::Stream {..},
+            ProtocolRecord::Result { token: Some(12), message, payload:Some(dict) }]
+            if message == "error" && dict["ddb-error"].expect_string_ref().unwrap() == "breakpoint-insertion"));
+    }
+
+    #[test]
+    fn remote_success_publishes_running_before_completion_and_next_stop() {
+        let mut protocol = GdbMiProtocol::new(true);
+        let output = protocol
+            .push_stdout(Bytes::from_static(
+                b"4^running\n*running,thread-id=\"all\"\n(gdb",
+            ))
+            .unwrap();
+        assert!(output.is_empty());
+        let output = protocol
+            .push_stdout(Bytes::from_static(
+                b") \n*stopped,thread-id=\"1\"\n5^done\n(gdb) \n",
+            ))
+            .unwrap();
+        assert!(matches!(&output[..], [
+            ProtocolRecord::Event { message: running,.. },
+            ProtocolRecord::Result {token:Some(4),..},
+            ProtocolRecord::Event { message: stopped,.. },
+            ProtocolRecord::Result {token:Some(5),..},
+        ] if running=="running" && stopped=="stopped"));
     }
 
     #[test]

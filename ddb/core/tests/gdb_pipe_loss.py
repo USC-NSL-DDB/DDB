@@ -36,7 +36,7 @@ def session(tag):
         "gdb_remote_pipe": [
             "sh",
             "-c",
-            'echo $$ > "$1" && exec gdbserver --once - /bin/sleep 10',
+            'echo $$ > "$1" && exec gdbserver --once - /bin/sleep 45',
             "sh",
             tag,
         ],
@@ -52,10 +52,28 @@ class PipeLoss(unittest.TestCase):
                 json.dumps({"tokens": [{"scope": "control", "token": token}]})
             )
             (path / "credentials").chmod(0o600)
+            # A function symbol beyond the executable mapping lets GDB resolve
+            # the location but prevents gdbserver from inserting the trap.
+            # Keep the basename for systems where sleep is a multicall binary.
+            subprocess.run(
+                [
+                    "objcopy",
+                    "--add-symbol",
+                    "unmapped=.text:0x10000000,global,function",
+                    "/bin/sleep",
+                    path / "sleep",
+                ],
+                check=True,
+            )
+            peer = session("peer")
+            peer["binary_path"] = str(path / "sleep")
+            peer["gdb_remote_pipe"][2] = peer["gdb_remote_pipe"][2].replace(
+                "/bin/sleep", "./sleep"
+            )
             (path / "config.json").write_text(
                 json.dumps(
                     {
-                        "StaticSessions": [session("lost"), session("peer")],
+                        "StaticSessions": [session("lost"), peer],
                         "Conf": {"on_exit": "detach", "auto_shutdown": False},
                     }
                 )
@@ -142,6 +160,49 @@ class PipeLoss(unittest.TestCase):
         self.assertEqual(sessions(), {"peer": before["peer"]})
         with self.assertRaises(ApiError):
             api.call("DebuggerService.ListFrames", {"threadId": thread["threadId"]})
+
+        target = {"session": {"sessionId": before["peer"]["sessionId"]}}
+        self.check_denied_resume(api, target)
+
+    def check_denied_resume(self, api, target):
+        def threads():
+            return api.call("DebuggerService.ListThreads", {"target": target})[
+                "threads"
+            ]
+
+        thread_id = threads()[0]["threadId"]
+
+        def run(method, **args):
+            admission = api.call(
+                "DebuggerControlService." + method, dict(target=target, **args)
+            )
+            return api.wait_operation(admission["operation"]["operationId"])
+
+        # GDB accepts a logical breakpoint and only tries to patch this
+        # unmapped address when continuing the process.
+        created = run(
+            "CreateBreakpoint", breakpoint={"function": {"functionName": "unmapped"}}
+        )
+        self.assertEqual(created["state"], "OPERATION_STATE_COMPLETED", created)
+        failed = run("Execute", action="EXECUTION_ACTION_CONTINUE")
+        self.assertEqual(failed["state"], "OPERATION_STATE_FAILED", failed)
+        self.assertIn("breakpoint", failed["error"]["message"])
+        rows = threads()
+        self.assertEqual(
+            [(t["threadId"], t["state"]) for t in rows],
+            [(thread_id, "THREAD_STATE_STOPPED")],
+        )
+        self.assertTrue(
+            api.call("DebuggerService.ListFrames", {"threadId": thread_id})["frames"]
+        )
+        removed = run(
+            "DeleteBreakpoint",
+            breakpointId=created["result"]["breakpoint"]["breakpointId"],
+        )
+        self.assertEqual(removed["state"], "OPERATION_STATE_COMPLETED", removed)
+        resumed = run("Execute", action="EXECUTION_ACTION_CONTINUE")
+        self.assertEqual(resumed["state"], "OPERATION_STATE_COMPLETED", resumed)
+        wait_for(lambda: threads()[0]["state"] == "THREAD_STATE_RUNNING")
 
 
 if __name__ == "__main__":
