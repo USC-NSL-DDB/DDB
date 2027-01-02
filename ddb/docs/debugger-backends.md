@@ -312,12 +312,22 @@ StaticSessions:
 Start with `ddb tui config.yaml` or `ddb serve config.yaml`. Replace 1234
 and the symbol file for your own test process. The example runs gdbserver
 locally. A remote helper may use the same pipe with a different argv.
-The required positive pid describes the intended target. GDB executes the
+The required positive pid describes the intended target. DDB executes the
 supplied argv, which must select that PID itself. DDB never adds a second
 local attach. Optional binary_path loads matching local symbols first.
-Only use trusted configurations and helpers. GDB runs each pipe through a
-shell with each argument individually quoted. DDB rejects multiline arguments,
+Use a trusted helper that stays in the foreground for the whole connection.
+DDB passes arguments directly and connects the helper's standard input and
+output to GDB through a private Unix socket. DDB rejects multiline arguments,
 sudo, binary launch, other debugger backends and kill-on-exit in this mode.
+
+When the helper exits unexpectedly, DDB retires that session even if GDB
+is idle at a breakpoint. Subscribe to `DdbEventService.SubscribeOutput`
+for a session log warning when DDB cannot confirm detach. A discovery
+sample with the same identity does not trigger an automatic retry.
+Check the original worker before starting a new session. A surviving
+tracer can sometimes remove its breakpoints on disconnect. Killing the
+tracer can leave trap instructions in the process. Silence on a live pipe
+alone cannot establish a disconnect.
 
 For remote interrupts, DDB asks a supporting stub to stop all threads of
 the selected process (`vCont;t`). This works for PID 1 and processes without

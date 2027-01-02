@@ -208,10 +208,7 @@ impl SessionSupervisor {
             cause = ?termination.cause,
             "session termination requested"
         );
-        self.remove_session(termination.sid).await;
-    }
-
-    async fn remove_session(&self, sid: u64) {
+        let sid = termination.sid;
         let session = {
             let _transition = self.transitions.lock().await;
             self.sessions.remove(&sid).map(|(_, session)| session)
@@ -224,6 +221,12 @@ impl SessionSupervisor {
         let was_active = {
             let mut managed = session.lock().await;
             let was_active = managed.phase == SessionPhase::Active;
+            if matches!(
+                termination.cause,
+                lifecycle::SessionTerminationCause::ProtocolExit { .. }
+            ) {
+                managed.process.confirm_target_exit();
+            }
             if let Err(error) = self.activation.deactivate(&mut managed.process).await {
                 error!(sid, ?error, "session cleanup failed");
             }

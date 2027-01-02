@@ -66,12 +66,14 @@ pub struct DebuggerCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebuggerSessionContext {
     channel_id: String,
+    pub(crate) gdb_endpoint: Option<std::path::PathBuf>,
 }
 
 impl DebuggerSessionContext {
     pub fn new() -> Self {
         Self {
             channel_id: uuid::Uuid::new_v4().simple().to_string(),
+            gdb_endpoint: None,
         }
     }
 
@@ -83,6 +85,7 @@ impl DebuggerSessionContext {
     pub(crate) fn for_test(channel_id: impl Into<String>) -> Self {
         Self {
             channel_id: channel_id.into(),
+            gdb_endpoint: None,
         }
     }
 }
