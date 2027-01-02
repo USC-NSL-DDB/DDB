@@ -14,7 +14,7 @@ use crate::{
     cmd_flow::breakpoint::BreakpointEventPublisher,
     connection::{RunningTransport, TransportEvent, TransportRequest},
     debugger::gdb::protocol::GdbMiProtocol,
-    debugger::lldb::protocol::LldbJsonProtocol,
+    debugger::protocol::json::JsonProtocol,
     notification::NotificationManager,
     state::RuntimeModel,
 };
@@ -1648,7 +1648,7 @@ async fn waits_for_protocol_ready_record_before_bootstrap_commands() {
     let (handle, task) = SessionHandle::spawn(
         51,
         transport,
-        Box::new(LldbJsonProtocol::new("runtime-test")),
+        Box::new(JsonProtocol::new("runtime-test")),
         lifecycle.bind(51),
         test_reducer(),
     );

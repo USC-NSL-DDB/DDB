@@ -10,7 +10,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
 };
 
@@ -90,7 +90,18 @@ impl LocalProcessController {
         let mut reader = BufReader::new(reader);
         loop {
             let mut line = Vec::new();
-            match reader.read_until(b'\n', &mut line).await {
+            const LIMIT: u64 = 16 * 1024 * 1024;
+            match (&mut reader)
+                .take(LIMIT + 1)
+                .read_until(b'\n', &mut line)
+                .await
+            {
+                Ok(n) if n as u64 > LIMIT => {
+                    let _ = out_tx
+                        .send_async(TransportEvent::Fault("debugger line exceeds 16 MiB".into()))
+                        .await;
+                    break;
+                }
                 Ok(0) => break,
                 Ok(_) => {
                     let event = if stderr {
@@ -119,15 +130,8 @@ impl LocalProcessController {
             let _ = out_tx.send_async(TransportEvent::Exited(None)).await;
         }
     }
-}
-
-#[async_trait]
-impl DebuggerTransport for LocalProcessController {
-    async fn launch(&mut self, cmd: &str) -> Result<RunningTransport> {
-        let (program, args) = Self::parse_command(cmd)?;
-        let mut child = Command::new(program);
+    fn spawn(&mut self, mut child: Command) -> Result<RunningTransport> {
         child
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -174,6 +178,29 @@ impl DebuggerTransport for LocalProcessController {
         )));
         self.child = Some(child);
         Ok(RunningTransport::new(in_tx, out_rx))
+    }
+}
+
+#[async_trait]
+impl DebuggerTransport for LocalProcessController {
+    async fn launch(&mut self, cmd: &str) -> Result<RunningTransport> {
+        let (program, args) = Self::parse_command(cmd)?;
+        let mut child = Command::new(program);
+        child.args(args);
+        self.spawn(child)
+    }
+
+    async fn launch_adapter(&mut self, path: &std::path::Path) -> Result<RunningTransport> {
+        let mut child = Command::new(path);
+        child
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "C.UTF-8")
+            .current_dir(
+                path.parent()
+                    .ok_or_else(|| anyhow!("missing adapter directory"))?,
+            );
+        self.spawn(child)
     }
 
     fn is_open(&self) -> bool {

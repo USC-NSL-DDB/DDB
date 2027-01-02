@@ -43,27 +43,29 @@ pub(crate) fn validate_static_session_config(
     }
     match config.conf.debugger.backend {
         DebuggerBackendKind::Mock => Ok(()),
-        DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb => match session.start_mode {
-            StaticSessionStartMode::Attach if session.pid == 0 => {
-                bail!("static attach sessions require a non-zero pid")
-            }
-            StaticSessionStartMode::Binary if session.binary_path.trim().is_empty() => {
-                bail!("static binary sessions require binary_path to be set")
-            }
-            StaticSessionStartMode::Binary => {
-                let metadata = std::fs::metadata(&session.binary_path).with_context(|| {
-                    format!("failed to inspect static binary {}", session.binary_path)
-                })?;
-                if !metadata.is_file() {
-                    bail!(
-                        "static binary {} is not a regular file",
-                        session.binary_path
-                    );
+        DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb | DebuggerBackendKind::Adapter => {
+            match session.start_mode {
+                StaticSessionStartMode::Attach if session.pid == 0 => {
+                    bail!("static attach sessions require a non-zero pid")
                 }
-                Ok(())
+                StaticSessionStartMode::Binary if session.binary_path.trim().is_empty() => {
+                    bail!("static binary sessions require binary_path to be set")
+                }
+                StaticSessionStartMode::Binary => {
+                    let metadata = std::fs::metadata(&session.binary_path).with_context(|| {
+                        format!("failed to inspect static binary {}", session.binary_path)
+                    })?;
+                    if !metadata.is_file() {
+                        bail!(
+                            "static binary {} is not a regular file",
+                            session.binary_path
+                        );
+                    }
+                    Ok(())
+                }
+                StaticSessionStartMode::Attach => Ok(()),
             }
-            StaticSessionStartMode::Attach => Ok(()),
-        },
+        }
         DebuggerBackendKind::Unknown => bail!("Unsupported debugger backend configured."),
     }
 }
@@ -212,7 +214,7 @@ impl SessionFactory {
                     config: session.mock,
                     pid: session.pid,
                 }),
-            DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb => {
+            DebuggerBackendKind::Gdb | DebuggerBackendKind::Lldb | DebuggerBackendKind::Adapter => {
                 let mode = match session.start_mode {
                     StaticSessionStartMode::Attach => {
                         SessionMode::Local(match session.gdb_remote_pipe {

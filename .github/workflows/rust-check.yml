@@ -261,6 +261,10 @@ jobs:
         working-directory: ddb
         run: DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/debugger_readers.py
 
+      - name: Verify an installed debugger adapter
+        working-directory: ddb
+        run: DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/adapter_sessions.py
+
       - name: Verify literal debugger source directories
         working-directory: ddb
         run: |

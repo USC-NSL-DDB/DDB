@@ -26,6 +26,7 @@ pub enum BackendKind {
     #[default]
     Gdb,
     Lldb,
+    Adapter,
     Mock,
     #[serde(other)]
     Unknown,
@@ -62,7 +63,18 @@ fn enabled() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct AdapterPackage {
+    pub path: PathBuf,
+    pub sha256: String,
+    #[serde(default)]
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DebuggerConfig {
+    #[serde(default)]
+    pub adapter: Option<AdapterPackage>,
     #[serde(default)]
     pub backend: BackendKind,
     #[serde(default = "enabled")]
@@ -84,6 +96,7 @@ impl Default for DebuggerConfig {
     fn default() -> Self {
         Self {
             backend: BackendKind::default(),
+            adapter: None,
             eager_stack_warmup: true,
             pretty_printing: true,
             source_mappings: Vec::new(),
@@ -96,6 +109,26 @@ impl Default for DebuggerConfig {
 
 impl DebuggerConfig {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.adapter.is_some() == (self.backend == BackendKind::Adapter),
+            "set adapter and backend: adapter together"
+        );
+        if let Some(package) = &self.adapter {
+            ensure!(
+                package.path.is_absolute() && package.settings.len() <= 64,
+                "invalid adapter package"
+            );
+            for (key, value) in &package.settings {
+                validate_text(key, "adapter setting", 128)?;
+                validate_text(value, "adapter value", 4096)?;
+            }
+            ensure!(
+                self.source_mappings.is_empty()
+                    && self.gdb == NativeSetup::default()
+                    && self.lldb == NativeSetup::default(),
+                "native setup is unavailable with a packaged adapter"
+            );
+        }
         ensure!(
             self.source_mappings.len() <= 128,
             "at most 128 debugger source mappings are allowed"

@@ -990,7 +990,7 @@ fn parse_breakpoint_location(args: &str) -> Result<BkptLoc> {
     parse_breakpoint_definition(args).map(|(location, _)| location)
 }
 
-fn parse_breakpoint_definition(args: &str) -> Result<(BkptLoc, BreakpointProperties)> {
+pub(crate) fn parse_breakpoint_definition(args: &str) -> Result<(BkptLoc, BreakpointProperties)> {
     let arguments = split_quoted_arguments(args)?;
     let location = arguments
         .last()

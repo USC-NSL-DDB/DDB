@@ -1,3 +1,4 @@
+pub(crate) mod json;
 mod value;
 
 use anyhow::Result;

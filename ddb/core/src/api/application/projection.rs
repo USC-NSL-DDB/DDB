@@ -609,7 +609,8 @@ impl<'a> ProjectionContext<'a> {
             BreakpointFeature::IgnoreCount as i32,
             BreakpointFeature::Temporary as i32,
         ];
-        if !matches!(self.config.conf.debugger.backend, DebuggerBackendKind::Lldb) {
+        let external = self.config.conf.debugger.backend == DebuggerBackendKind::Adapter;
+        if !external && !matches!(self.config.conf.debugger.backend, DebuggerBackendKind::Lldb) {
             breakpoint_features.push(BreakpointFeature::Hardware as i32);
         }
         breakpoint_features.extend([
@@ -619,6 +620,31 @@ impl<'a> ProjectionContext<'a> {
             BreakpointFeature::Logpoint as i32,
         ]);
 
+        let mut supported_operations = supported_operations;
+        let mut execution_actions = execution_actions;
+        if external {
+            breakpoint_features.retain(|&feature| {
+                ![
+                    BreakpointFeature::IgnoreCount as i32,
+                    BreakpointFeature::Temporary as i32,
+                    BreakpointFeature::Logpoint as i32,
+                ]
+                .contains(&feature)
+            });
+            execution_actions.retain(|action| {
+                !matches!(action, ExecutionAction::Jump | ExecutionAction::Signal)
+            });
+            supported_operations.retain(|op| {
+                !matches!(
+                    op,
+                    OperationKind::RawCommand
+                        | OperationKind::SetVariable
+                        | OperationKind::ConfigureDebugger
+                        | OperationKind::Evaluate
+                        | OperationKind::DistributedBacktrace
+                )
+            });
+        }
         let execution_action_capabilities = execution_actions
             .iter()
             .map(|action| {
@@ -687,14 +713,17 @@ impl<'a> ProjectionContext<'a> {
                 .map(|kind| kind as i32)
                 .collect(),
             cancellable_operation_kinds: Vec::new(),
-            ddb_features: vec![
-                "distributed_backtrace".to_string(),
-                "multi_target_routing".to_string(),
-                "group_breakpoints".to_string(),
-                "backend_stop_policies".to_string(),
-                "automatic_stop_provenance".to_string(),
-                "execution_guards".to_string(),
-            ],
+            ddb_features: [(!external).then(|| "distributed_backtrace".to_string())]
+                .into_iter()
+                .flatten()
+                .chain([
+                    "multi_target_routing".to_string(),
+                    "group_breakpoints".to_string(),
+                    "backend_stop_policies".to_string(),
+                    "automatic_stop_provenance".to_string(),
+                    "execution_guards".to_string(),
+                ])
+                .collect(),
             limits: Some(limits),
             authentication_mode,
             permission_scopes: vec![
@@ -714,7 +743,7 @@ impl<'a> ProjectionContext<'a> {
             DebuggerBackendKind::Gdb => BackendKind::Gdb,
             DebuggerBackendKind::Lldb => BackendKind::Lldb,
             DebuggerBackendKind::Mock => BackendKind::Mock,
-            DebuggerBackendKind::Unknown => BackendKind::Other,
+            DebuggerBackendKind::Unknown | DebuggerBackendKind::Adapter => BackendKind::Other,
         };
         BackendDescriptor {
             kind: kind as i32,
@@ -724,6 +753,9 @@ impl<'a> ProjectionContext<'a> {
                     BackendKind::Gdb => "ddb.backend.gdb",
                     BackendKind::Lldb => "ddb.backend.lldb",
                     BackendKind::Mock => "ddb.backend.mock",
+                    BackendKind::Other if self.config.conf.debugger.adapter.is_some() => {
+                        "ddb.backend.adapter.v1"
+                    }
                     BackendKind::Other | BackendKind::Unspecified => "ddb.backend.other",
                 }
                 .to_string(),

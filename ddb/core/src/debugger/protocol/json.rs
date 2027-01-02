@@ -13,21 +13,30 @@ const TEST_CHANNEL_ID: &str = "test-channel";
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
-pub struct LldbJsonProtocol {
+pub struct JsonProtocol {
     buffer: BytesMut,
     record_prefix: String,
+    adapter: bool,
 }
 
-impl LldbJsonProtocol {
+impl JsonProtocol {
+    pub(crate) fn adapter(channel_id: &str) -> Self {
+        Self {
+            adapter: true,
+            ..Self::new(channel_id)
+        }
+    }
+
     pub fn new(channel_id: &str) -> Self {
         Self {
             buffer: BytesMut::new(),
+            adapter: false,
             record_prefix: format!("{RECORD_PREFIX}{channel_id}@"),
         }
     }
 }
 
-impl Default for LldbJsonProtocol {
+impl Default for JsonProtocol {
     fn default() -> Self {
         Self::new(TEST_CHANNEL_ID)
     }
@@ -80,32 +89,36 @@ enum JsonStreamKind {
     InferiorStderr,
 }
 
-impl DebuggerProtocol for LldbJsonProtocol {
+impl DebuggerProtocol for JsonProtocol {
     fn starts_ready(&self) -> bool {
         false
     }
 
     fn encode_command(&self, command: ProtocolCommand<'_>) -> Result<Bytes> {
+        if self.adapter {
+            return crate::debugger::adapter::request(command);
+        }
         encode_request(command.token, command.command, command.thread_id)
     }
 
     fn push_stdout(&mut self, bytes: Bytes) -> Result<Vec<ProtocolRecord>> {
         self.buffer.extend_from_slice(&bytes);
-        if self.buffer.len() > MAX_RECORD_BYTES && !self.buffer.contains(&b'\n') {
-            bail!(
-                "LLDB bridge record exceeded {} bytes without a delimiter",
-                MAX_RECORD_BYTES
-            );
+        if self
+            .buffer
+            .as_ref()
+            .split(|b| *b == b'\n')
+            .any(|line| line.len() > MAX_RECORD_BYTES)
+        {
+            bail!("debugger bridge record exceeds limit");
         }
-
         let Some(last_newline) = self.buffer.iter().rposition(|byte| *byte == b'\n') else {
             return Ok(Vec::new());
         };
         let complete = self.buffer.split_to(last_newline + 1);
         let text =
-            std::str::from_utf8(&complete).context("LLDB bridge output is not valid UTF-8")?;
+            std::str::from_utf8(&complete).context("debugger bridge output is not valid UTF-8")?;
         text.lines()
-            .filter_map(|line| decode_line(line, &self.record_prefix))
+            .filter_map(|line| decode_line(line, &self.record_prefix, self.adapter))
             .collect::<Result<Vec<_>>>()
     }
 }
@@ -116,12 +129,12 @@ pub(crate) fn encode_request(token: u64, command: &str, thread_id: Option<u64>) 
         command,
         thread_id,
     })
-    .context("failed to encode LLDB bridge request")?;
+    .context("failed to encode debugger bridge request")?;
     encoded.push(b'\n');
     Ok(Bytes::from(encoded))
 }
 
-fn decode_line(line: &str, record_prefix: &str) -> Option<Result<ProtocolRecord>> {
+fn decode_line(line: &str, record_prefix: &str, adapter: bool) -> Option<Result<ProtocolRecord>> {
     let Some(json) = line.strip_prefix(record_prefix) else {
         let line = line.trim();
         return (!line.is_empty()).then(|| {
@@ -133,8 +146,15 @@ fn decode_line(line: &str, record_prefix: &str) -> Option<Result<ProtocolRecord>
     };
     Some(
         serde_json::from_str::<Response>(json)
-            .with_context(|| format!("failed to decode LLDB bridge record: {json}"))
-            .and_then(normalize_response),
+            .with_context(|| format!("failed to decode debugger bridge record: {json}"))
+            .and_then(|r| {
+                if let Response::Ready { _message } = &r {
+                    if adapter && _message != "adapter/1" {
+                        bail!("incompatible debugger adapter version");
+                    }
+                }
+                normalize_response(r)
+            }),
     )
 }
 
@@ -202,7 +222,7 @@ mod tests {
 
     #[test]
     fn requests_are_json_framed_without_mi_token_rules() {
-        let protocol = LldbJsonProtocol::default();
+        let protocol = JsonProtocol::default();
         let wire = protocol
             .encode_command(ProtocolCommand {
                 token: 9,
@@ -217,8 +237,18 @@ mod tests {
     }
 
     #[test]
+    fn adapter_rejects_an_unknown_version() {
+        let mut codec = JsonProtocol::adapter("test");
+        assert!(codec
+            .push_stdout(Bytes::from_static(
+                b"@DDB@test@{\"type\":\"ready\",\"message\":\"adapter/2\"}\n"
+            ))
+            .is_err());
+    }
+
+    #[test]
     fn fragmented_json_records_normalize_scalar_types() {
-        let mut protocol = LldbJsonProtocol::default();
+        let mut protocol = JsonProtocol::default();
         assert!(protocol
             .push_stdout(Bytes::from_static(
                 b"@DDB@test-channel@{\"type\":\"result\",\"token\":2,"
@@ -243,7 +273,7 @@ mod tests {
 
     #[test]
     fn native_lldb_noise_is_a_stream_record_not_a_protocol_fault() {
-        let mut protocol = LldbJsonProtocol::default();
+        let mut protocol = JsonProtocol::default();
         let records = protocol
             .push_stdout(Bytes::from_static(
                 b"(lldb) command script import bridge.py\n",
@@ -260,7 +290,7 @@ mod tests {
 
     #[test]
     fn embedded_record_marker_in_inferior_output_is_not_protocol() {
-        let mut protocol = LldbJsonProtocol::default();
+        let mut protocol = JsonProtocol::default();
         let records = protocol
             .push_stdout(Bytes::from_static(
                 b"inferior: @DDB@{\"type\":\"result\",\"token\":7,\"message\":\"done\"}\n",
@@ -279,7 +309,7 @@ mod tests {
 
     #[test]
     fn another_sessions_record_prefix_is_plain_output() {
-        let mut protocol = LldbJsonProtocol::new("expected");
+        let mut protocol = JsonProtocol::new("expected");
         let records = protocol
             .push_stdout(Bytes::from_static(
                 b"@DDB@other@{\"type\":\"result\",\"token\":7,\"message\":\"done\"}\n",
@@ -298,7 +328,7 @@ mod tests {
 
     #[test]
     fn ready_record_marks_the_structured_protocol_boundary() {
-        let mut protocol = LldbJsonProtocol::new("expected");
+        let mut protocol = JsonProtocol::new("expected");
         let records = protocol
             .push_stdout(Bytes::from_static(
                 b"@DDB@expected@{\"type\":\"ready\",\"message\":\"ready\"}\n",
