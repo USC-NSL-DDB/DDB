@@ -136,8 +136,9 @@ including for a state-only package. If configured, the `events` and
 `observations` source roles still use their own processes and contracts.
 
 - DDB sends `hello` with `versions: [2]`, the configured string map
-  `settings`, `max_in_flight: 4`, `max_callbacks: 4` and `subscriptions: []`.
-  Respond with `register`, version 2 and the same fields as v1. All providers
+  `settings`, `max_in_flight: 4`, `max_callbacks: 4` and a `subscriptions` list.
+  Respond with `register`, version 2, the v1 registration fields and the
+  subset of offered `subscriptions` you want, defaulting to none. All providers
   in this registration share the process. Keep secrets out of settings.
 - Each `invoke` adds `binding`. For a granted stack action DDB supplies
   `{server, session, thread, stop}` from the admitted inspection. Otherwise
@@ -162,3 +163,35 @@ including for a state-only package. If configured, the `events` and
   DDB withdraws its live states. Restart DDB for a fresh epoch. Durable
   evidence belongs in the execution history. Never infer continued coverage
   from the last state a client cached.
+
+## Subscribe to debugger state
+
+Enable the passive `execution` subscription for a reviewed package by setting
+`protocol: 2` and `execution_tags: [worker]`. Tags match session tags exactly.
+Use `["*"]` only to grant every session. An omitted or empty list grants
+nothing. The package must also request `execution` in its registration.
+Restart DDB after changing grants. Disconnect ends the subscription.
+
+DDB sends a complete initial snapshot and replaces it as visible sessions,
+threads or stops change. This is a current view. Transient stops can be missed.
+A subscription confers no inspection, interception or control authority.
+
+```json
+{"type":"execution","epoch":"…","server":"…","sequence":1,"resync":true,
+ "gap":null,"sessions":[{"session":"…","tag":"worker","status":"stopped",
+ "threads":[{"thread":"…","backend_thread_id":3,"status":"stopped","stop":"…@12"}]}]}
+```
+
+- Replace the cache on every snapshot. Scope sequence numbers to one worker
+  epoch. A session ID identifies the attached session. A debugger-local
+  thread number can repeat across sessions. Require independent evidence to
+  identify a workload incarnation or an application task.
+- Invalidate on a null stop, disappearance, disconnect or server change.
+  Recheck a stop before acting. No paths, frames or arguments travel with
+  these notifications.
+- A slow writer has one waiting snapshot. `coalesced` or `lagged` signals
+  that intermediate changes may be missing. A non-null list is the latest
+  full projection. On `oversize` or `unavailable`, sessions is null and the
+  entire old view must be discarded. DDB limits each projection to 512
+  combined session and thread rows and 60 KiB serialized. A valid view after
+  a gap establishes a new baseline.

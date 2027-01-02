@@ -4,7 +4,11 @@ async fn load(
     packages: &[Package],
     shutdown: &ShutdownCtrl,
 ) -> Result<Vec<Arc<dyn ExtensionProvider>>> {
-    super::load(packages, shutdown, &crate::state::RuntimeModel::new()).await
+    Ok(
+        super::load(packages, shutdown, &crate::state::RuntimeModel::new())
+            .await?
+            .providers,
+    )
 }
 use ddb_api_extension::{ExtensionRegistry, InvocationError};
 use serde_json::json;
@@ -72,6 +76,7 @@ fn package(path: &std::path::Path, peer: &str) -> Package {
     Package {
         id: "example.probe".into(),
         protocol: 1,
+        execution_tags: Default::default(),
         path: path.into(),
         roles: default_roles(),
         attach: None,
@@ -416,4 +421,34 @@ async fn invalid_publications_and_out_of_budget_calls_retire_only_the_offending_
         assert!(api.collect_states().states.is_empty());
         healthy.invoke(request("ping"), 65536).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn execution_subscription_needs_explicit_operator_scope_and_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let peer = live_peer().replace(
+        "providers=[worker,other]",
+        "providers=[worker,other],subscriptions=['execution']",
+    );
+    let mut pkg = package(&dir.path().join("peer"), &peer);
+    pkg.protocol = 2;
+    pkg.settings.insert("group".into(), "workers".into());
+    let shutdown = ShutdownCtrl::new();
+    let model = crate::state::RuntimeModel::new();
+    for (tags, valid) in [
+        (vec![], false),
+        (vec![""], false),
+        (vec!["*", "worker"], false),
+        (vec!["worker"], true),
+    ] {
+        pkg.execution_tags = tags.into_iter().map(String::from).collect();
+        assert_eq!(
+            super::load(std::slice::from_ref(&pkg), &shutdown, &model)
+                .await
+                .is_ok(),
+            valid
+        );
+    }
+    pkg.protocol = 1;
+    assert!(super::load(&[pkg], &shutdown, &model).await.is_err());
 }

@@ -311,14 +311,19 @@ impl Router {
         }
     }
 
-    pub(super) fn start(mut self, peer: Peer, model: Weak<RuntimeModel>) {
+    pub(super) fn start(
+        mut self,
+        peer: Peer,
+        model: Weak<RuntimeModel>,
+        mut updates: Option<super::subscription::Updates>,
+    ) {
         tokio::spawn(async move {
             let Peer {
                 mut input,
                 mut output,
                 alive,
                 lifetime,
-                ..
+                epoch,
             } = peer;
             let (tx, rx) = mpsc::channel(1);
             let (out, mut messages) = mpsc::channel(QUEUE);
@@ -330,7 +335,13 @@ impl Router {
                 }
             };
             let writer = async {
-                while let Some(message) = messages.recv().await {
+                loop {
+                    let message = tokio::select! {
+                        biased;
+                        value = messages.recv() => value,
+                        event = super::subscription::next(&mut updates, &epoch) => event,
+                    };
+                    let Some(message) = message else { break };
                     if !matches!(
                         timeout(DEADLINE, wire::send(&mut input, message)).await,
                         Ok(Ok(()))
