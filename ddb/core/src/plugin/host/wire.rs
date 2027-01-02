@@ -21,7 +21,7 @@ use super::{
     Package, Registration,
 };
 
-const MAX_BYTES: usize = 65536;
+pub(super) const MAX_BYTES: usize = 65536;
 pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 
 struct Worker {
@@ -132,7 +132,11 @@ impl Peer {
             hello["settings"] = json!(package.settings);
             hello["max_in_flight"] = json!(MAX_CALLS);
             hello["max_callbacks"] = json!(MAX_CALLBACKS);
-            hello["subscriptions"] = json!([]);
+            hello["subscriptions"] = if package.execution_tags.is_empty() {
+                json!([])
+            } else {
+                json!(["execution"])
+            };
         }
         let registration: Registration = timeout(DEADLINE, async {
             send(&mut input, hello).await?;
@@ -144,7 +148,10 @@ impl Peer {
             registration.kind == "register"
                 && registration.version == package.protocol
                 && registration.epoch == epoch
-                && registration.subscriptions.is_empty(),
+                && registration
+                    .subscriptions
+                    .iter()
+                    .all(|kind| kind == "execution" && !package.execution_tags.is_empty()),
             "incompatible plugin handshake"
         );
         ensure!(registration.id == package.id, "unexpected plugin identity");

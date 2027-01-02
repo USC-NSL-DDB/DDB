@@ -1,19 +1,23 @@
-"""Synchronous SDK for one isolated DDB plugin process, protocol v1.
+"""SDK for one installed DDB plugin process.
 
-Register one or more providers with serve(). Only the current action handler
-receives the callback handle. DDB owns authorization, deadlines and termination.
-Reserve stdout for the protocol. Never log action arguments or debugger data.
+Only an action handler receives a scoped invocation. DDB owns authorization,
+deadlines and termination. Reserve stdout for the protocol.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from concurrent.futures import Future
 from dataclasses import dataclass
+from queue import Empty, Queue
+from threading import Event, Lock, Thread, current_thread
 from typing import Any, BinaryIO, Callable, Sequence
 
 MAX_LINE = 65536
 MAX_FRAMES = 32
+MAX_CALLS = 4
+MAX_CALLBACKS = 4
 Document = dict[str, Any]
 
 
@@ -29,6 +33,7 @@ class Action:
     response: Document
     handler: Callable[[Invocation, Document], Document]
     services: tuple[str, ...] = ()
+    read_only: bool = False
 
     def descriptor(self) -> Document:
         return {
@@ -37,6 +42,7 @@ class Action:
             "request": self.request,
             "response": self.response,
             "services": list(self.services),
+            **({"read_only": True} if self.read_only else {}),
         }
 
 
@@ -60,6 +66,16 @@ class Provider:
         }
 
 
+@dataclass(frozen=True)
+class StopBinding:
+    """Exact identity of this invocation's host-selected stop."""
+
+    server: str
+    session: str
+    thread: str
+    stop: str
+
+
 def _object(pairs: list[tuple[str, Any]]) -> Document:
     value = dict(pairs)
     if len(value) != len(pairs):
@@ -76,6 +92,7 @@ class _Wire:
         self.source = source
         self.sink = sink
         self.limit = MAX_LINE
+        self._writer = Lock()
 
     def read(self, *, eof: bool = False) -> Document | None:
         # Host bounds apply to the JSON bytes, excluding the LF delimiter.
@@ -98,31 +115,79 @@ class _Wire:
         data = json.dumps(fields, separators=(",", ":"), allow_nan=False).encode() + b"\n"
         if len(data) - 1 > self.limit:
             raise ProtocolError("outbound message exceeds negotiated limit")
-        self.sink.write(data)
-        self.sink.flush()
+        with self._writer:
+            self.sink.write(data)
+            self.sink.flush()
+
+    def disconnect(self) -> None:
+        with self._writer:
+            self.sink.close()
 
 
 class Invocation:
-    """One single-use frame grant for the host-selected thread and stop."""
+    """A handler-local grant. Check cancelled during lengthy operations."""
 
-    def __init__(self, wire: _Wire, epoch: str, call: str, services: tuple[str, ...]):
+    def __init__(self, wire: _Wire, epoch: str, call: str, services: tuple[str, ...],
+                 binding: StopBinding | None = None, callbacks: int | None = None):
+        self.binding = binding
+        self.cancelled = Event()
         self._wire = wire
         self._epoch = epoch
         self._call = call
         self._services = services
-        self._available = True
+        self._live = callbacks is not None
+        self._remaining = callbacks if callbacks is not None else 1
+        self._lock = Lock()
+        self._pending: Future[Document] | None = None
+        self._owner: Thread | None = None
+
+    def _run(self, action: Action, payload: Document) -> Document:
+        self._owner = current_thread()
+        try:
+            result = action.handler(self, payload)
+            if not isinstance(result, dict):
+                raise TypeError("expected an object result")
+            return result
+        finally:
+            self._owner = None
+
+    def _cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            self._remaining = 0
+            if self._pending is not None:
+                self._pending.set_exception(PermissionError("invocation cancelled"))
+                self._pending = None
+
+    def _deliver(self, reply: Document) -> None:
+        with self._lock:
+            if self._pending is None:
+                raise ProtocolError("unexpected callback response")
+            self._pending.set_result(self._validate_reply(reply))
+            self._pending = None
 
     def list_frames(self, limit: int) -> Document:
-        """Read a bounded page from this invocation's stop. No rerouting is possible."""
-        if not self._available or "list_frames" not in self._services:
-            raise PermissionError("frame callback unavailable")
-        if type(limit) is not int or not 1 <= limit <= MAX_FRAMES:
-            raise ValueError("invalid frame limit")
-        self._available = False
-        self._wire.send(type="list_frames", epoch=self._epoch, call=self._call, limit=limit)
-        reply = self._wire.read()
-        if reply == {"type": "frames_error", "epoch": self._epoch, "call": self._call}:
+        """Read a bounded page from this invocation's stop."""
+        with self._lock:
+            if (self._owner is not current_thread() or self.cancelled.is_set()
+                    or not self._remaining or "list_frames" not in self._services):
+                raise PermissionError("frame callback unavailable")
+            if type(limit) is not int or not 1 <= limit <= MAX_FRAMES:
+                raise ValueError("invalid frame limit")
+            self._remaining -= 1
+            pending = self._pending = Future() if self._live else None
+            self._wire.send(type="list_frames", epoch=self._epoch, call=self._call, limit=limit)
+        # Only the v1 handler reads the pipe. The live dispatcher routes
+        # replies to their waiting handler and continues processing cancels.
+        reply = pending.result() if pending is not None else self._validate_reply(self._wire.read())
+        if reply["type"] == "frames_error":
+            self._remaining = 0
             raise RuntimeError("stack unavailable for this stop")
+        return reply["value"]
+
+    def _validate_reply(self, reply: Document | None) -> Document:
+        if reply == {"type": "frames_error", "epoch": self._epoch, "call": self._call}:
+            return reply
         if (
             reply is None
             or set(reply) != {"type", "epoch", "call", "value"}
@@ -132,7 +197,182 @@ class Invocation:
             or not isinstance(reply["value"], dict)
         ):
             raise ProtocolError("invalid or unrelated callback response")
-        return reply["value"]
+        if self.binding and any(reply["value"].get(k) != v for k, v in vars(self.binding).items()):
+            raise ProtocolError("callback from a different stop")
+        return reply
+
+
+class Runtime:
+    """Package-wide publisher. No debugger services are available here."""
+
+    def __init__(self, wire: _Wire, hello: Document, providers: Sequence[Provider]):
+        self.settings: dict[str, str] = hello["settings"]
+        self.closed = Event()
+        self._wire = wire
+        self._epoch = hello["epoch"]
+        self._sequences = {provider.id: 0 for provider in providers}
+        self._publisher = Lock()
+
+    def publish(self, provider: str, value: Document) -> None:
+        """Replace one registered provider's state from any plugin thread."""
+        if not isinstance(value, dict):
+            raise TypeError("expected an object state")
+        with self._publisher:
+            if self.closed.is_set():
+                raise RuntimeError("plugin disconnected")
+            if provider not in self._sequences:
+                raise ValueError("unknown provider")
+            seq = self._sequences[provider] + 1
+            self._wire.send(type="publish", epoch=self._epoch, provider=provider,
+                            seq=seq, value=value)
+            self._sequences[provider] = seq
+
+
+def _binding(value: Any, action: Action) -> StopBinding | None:
+    if value is None and "list_frames" not in action.services:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"server", "session", "thread", "stop"}
+            or not all(isinstance(v, str) and v for v in value.values())):
+        raise ProtocolError("invalid stop binding")
+    return StopBinding(**value)
+
+
+def _invocation(message: Document, epoch: str, live: bool) -> None:
+    keys = {"type", "epoch", "call", "provider", "action", "payload"}
+    if live:
+        keys.add("binding")
+    if (
+        set(message) != keys or message["type"] != "invoke" or message["epoch"] != epoch
+        or not isinstance(message["call"], str) or not message["call"]
+        or not isinstance(message["provider"], str) or not isinstance(message["action"], str)
+        or not isinstance(message["payload"], dict)
+    ):
+        raise ProtocolError("invalid invocation")
+
+
+class _Observer:
+    """One pending full snapshot. Slow observers never block the pipe reader."""
+
+    def __init__(self, runtime: Runtime, handler: Callable[[Runtime, Document], None]):
+        self._latest: Queue[Document | None] = Queue(maxsize=1)
+        self._sequence = 0
+        self._server: str | None = None
+        Thread(target=self._observe, args=(runtime, handler), daemon=True).start()
+
+    def _observe(self, runtime: Runtime, handler: Callable[[Runtime, Document], None]) -> None:
+        try:
+            while (event := self._latest.get()) is not None:
+                handler(runtime, event)
+        except Exception:
+            # Stop advertising stale state if the observer fails.
+            runtime.closed.set()
+            runtime._wire.disconnect()
+
+    def offer(self, event: Document | None) -> None:
+        skipped = False
+        if event is not None:
+            if (
+                set(event) != {"sequence", "resync", "gap", "sessions", "server"}
+                or type(event["sequence"]) is not int or event["sequence"] <= self._sequence
+                or not isinstance(event["server"], str) or not event["server"]
+                or self._server not in (None, event["server"])
+                or type(event["resync"]) is not bool
+                or (event["gap"] is not None and not isinstance(event["gap"], str))
+                or (event["sessions"] is None and event["gap"] is None)
+                or (event["sessions"] is not None and not isinstance(event["sessions"], list))
+            ):
+                raise ProtocolError("invalid execution snapshot")
+            skipped = event["sequence"] != self._sequence + 1
+            self._sequence = event["sequence"]
+            self._server = event["server"]
+        try:
+            self._latest.get_nowait()
+            skipped = True
+        except Empty:
+            pass
+        if event is not None and skipped:
+            event.update(gap=event["gap"] or "coalesced", resync=True)
+        self._latest.put_nowait(event)
+
+
+def _serve_live(
+    runtime: Runtime,
+    hello: Document,
+    actions: dict[tuple[str, str], Action],
+    start: Callable[[Runtime], None] | None,
+    observe: Callable[[Runtime, Document], None] | None,
+) -> None:
+    wire, epoch = runtime._wire, hello["epoch"]
+    active: dict[str, Invocation] = {}
+    lock = Lock()
+    observer = None
+
+    def run(call: str, grant: Invocation, action: Action, payload: Document) -> None:
+        try:
+            result = grant._run(action, payload)
+        except Exception:
+            result = None
+        finally:
+            # Release capacity before the host can observe the terminal reply
+            # and immediately submit another call.
+            with lock:
+                del active[call]
+        if runtime.closed.is_set():
+            return
+        if result is not None and not grant.cancelled.is_set():
+            try:
+                wire.send(type="result", epoch=epoch, call=call, value=result)
+                return
+            except (ValueError, TypeError, RecursionError, ProtocolError):
+                pass
+        wire.send(type="error", epoch=epoch, call=call)
+
+    try:
+        if start is not None:
+            start(runtime)
+        if observe is not None:
+            observer = _Observer(runtime, observe)
+        while (msg := wire.read(eof=True)) is not None:
+            if msg.get("epoch") != epoch or runtime.closed.is_set():
+                raise ProtocolError("unexpected host epoch")
+            kind = msg.get("type")
+            if kind == "execution" and observer is not None:
+                del msg["epoch"], msg["type"]
+                observer.offer(msg)
+                continue
+            call = msg.get("call")
+            if not isinstance(call, str) or not call:
+                raise ProtocolError("missing call id")
+            with lock:
+                current = active.get(call)
+                full = len(active) >= hello["max_in_flight"]
+            if kind == "cancel" and set(msg) == {"type", "epoch", "call"}:
+                # Cancellation can cross a terminal reply on the duplex pipe.
+                if current is not None:
+                    current._cancel()
+                continue
+            if kind in ("frames", "frames_error") and current is not None:
+                current._deliver(msg)
+                continue
+            _invocation(msg, epoch, True)
+            if current is not None:
+                raise ProtocolError("duplicate active call")
+            action = actions.get((msg["provider"], msg["action"]))
+            if action is None or full:
+                wire.send(type="error", epoch=epoch, call=call)
+                continue
+            grant = Invocation(wire, epoch, call, action.services, _binding(msg["binding"], action),
+                               hello["max_callbacks"])
+            with lock:
+                active[call] = grant
+            Thread(target=run, args=(call, grant, action, msg["payload"]), daemon=True).start()
+    finally:
+        runtime.closed.set()
+        if observer is not None:
+            observer.offer(None)
+        with lock:
+            for grant in active.values():
+                grant._cancel()
 
 
 def serve(
@@ -140,27 +380,45 @@ def serve(
     release: str,
     providers: Sequence[Provider],
     *,
+    protocol: int = 1,
+    on_start: Callable[[Runtime], None] | None = None,
+    on_execution: Callable[[Runtime, Document], None] | None = None,
     source: BinaryIO | None = None,
     sink: BinaryIO | None = None,
 ) -> None:
-    """Negotiate one host epoch, then handle sequential actions and nested reads."""
+    """Serve one package. Opt into v2 for live publication and concurrent actions."""
+    if type(protocol) is not int or protocol not in (1, 2):
+        raise ValueError("unsupported protocol")
+    if protocol == 1 and (on_start is not None or on_execution is not None):
+        raise ValueError("live providers require protocol 2")
     wire = _Wire(source if source is not None else sys.stdin.buffer,
                  sink if sink is not None else sys.stdout.buffer)
     hello = wire.read()
+    keys = {"type", "versions", "epoch", "services", "max_bytes"}
+    if protocol == 2:
+        keys.update({"max_in_flight", "max_callbacks", "subscriptions", "settings"})
     if (
-        hello is None
-        or set(hello) != {"type", "versions", "epoch", "services", "max_bytes"}
-        or hello["type"] != "hello"
+        hello is None or set(hello) != keys or hello["type"] != "hello"
         or not isinstance(hello["versions"], list)
-        or not any(type(v) is int and v == 1 for v in hello["versions"])
-        or not isinstance(hello["epoch"], str)
-        or not hello["epoch"]
+        or not any(type(v) is int and v == protocol for v in hello["versions"])
+        or not isinstance(hello["epoch"], str) or not hello["epoch"]
         or not isinstance(hello["services"], list)
         or not all(isinstance(item, str) for item in hello["services"])
-        or type(hello["max_bytes"]) is not int
-        or hello["max_bytes"] <= 0
+        or type(hello["max_bytes"]) is not int or hello["max_bytes"] <= 0
     ):
         raise ProtocolError("incompatible host greeting")
+    capabilities = {}
+    if protocol == 2:
+        if (type(hello["max_in_flight"]) is not int or not 1 <= hello["max_in_flight"] <= MAX_CALLS
+                or type(hello["max_callbacks"]) is not int
+                or not 1 <= hello["max_callbacks"] <= MAX_CALLBACKS
+                or not isinstance(hello["settings"], dict)
+                or not all(isinstance(v, str) for v in hello["settings"].values())
+                or not isinstance(hello["subscriptions"], list)
+                or not all(isinstance(v, str) for v in hello["subscriptions"])
+                or (on_execution is not None and "execution" not in hello["subscriptions"])):
+            raise ProtocolError("incompatible live provider grants")
+        capabilities["subscriptions"] = ["execution"] if on_execution is not None else []
     wire.limit = min(MAX_LINE, hello["max_bytes"])
     epoch = hello["epoch"]
     handlers: dict[tuple[str, str], Action] = {}
@@ -177,20 +435,15 @@ def serve(
                 raise ProtocolError("missing required service")
             handlers[key] = action
 
-    wire.send(type="register", version=1, epoch=epoch, id=plugin_id, release=release,
-              providers=[p.descriptor() for p in providers])
+    wire.send(type="register", version=protocol, epoch=epoch, id=plugin_id, release=release,
+              providers=[p.descriptor() for p in providers], **capabilities)
+    if protocol == 2:
+        runtime = Runtime(wire, hello, providers)
+        _serve_live(runtime, hello, handlers, on_start, on_execution)
+        return
+
     while (request := wire.read(eof=True)) is not None:
-        if (
-            set(request) != {"type", "epoch", "call", "provider", "action", "payload"}
-            or request["type"] != "invoke"
-            or request["epoch"] != epoch
-            or not isinstance(request["call"], str)
-            or not request["call"]
-            or not isinstance(request["provider"], str)
-            or not isinstance(request["action"], str)
-            or not isinstance(request["payload"], dict)
-        ):
-            raise ProtocolError("invalid invocation")
+        _invocation(request, epoch, False)
         call = request["call"]
         action = handlers.get((request["provider"], request["action"]))
         if action is None:
@@ -198,9 +451,7 @@ def serve(
             continue
         grant = Invocation(wire, epoch, call, action.services)
         try:
-            result = action.handler(grant, request["payload"])
-            if not isinstance(result, dict):
-                raise TypeError("expected an object result")
+            result = grant._run(action, request["payload"])
         except ProtocolError:
             raise
         except Exception:
@@ -208,5 +459,3 @@ def serve(
             wire.send(type="error", epoch=epoch, call=call)
         else:
             wire.send(type="result", epoch=epoch, call=call, value=result)
-        finally:
-            grant._available = False

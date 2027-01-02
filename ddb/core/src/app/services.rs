@@ -87,8 +87,10 @@ impl ApplicationServices {
             command_executor.clone(),
             SourceResolutionPolicy::configured(),
         );
-        let mut installed =
-            crate::plugin::host::load(&config.conf.plugins, &shutdown, &runtime_model).await?;
+        let crate::plugin::host::Loaded {
+            providers: mut installed,
+            subscriptions,
+        } = crate::plugin::host::load(&config.conf.plugins, &shutdown, &runtime_model).await?;
         let sources = crate::plugin::host::Sources::stage(&config.conf.plugins)?;
         let mut membership = None;
         if let Some(source) = sources.observations {
@@ -187,6 +189,7 @@ impl ApplicationServices {
             Arc::clone(&shutdown),
             api_config,
         )?;
+        subscriptions.start(&application_api, &api_queries, &shutdown);
         let session_supervisor = SessionSupervisor::new(
             Arc::clone(&config),
             Arc::clone(&plugin),

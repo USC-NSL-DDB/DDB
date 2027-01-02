@@ -1,12 +1,13 @@
 //! A provider borrows this capability only while its action is running.
 //! Both the public stop and the native dispatch revisions are fixed at admission.
 
-use std::sync::Arc;
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use ddb_api_extension::{
     ExtensionInvocation, InvocationServices, ProviderError, ProviderErrorKind,
 };
 use ddb_api_types::v2::{self, extension_payload::Payload, target::Selector};
+use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
 use serde_json::{json, Value};
 
 use super::{
@@ -14,12 +15,14 @@ use super::{
     stop_policies::{leased_guard, ReadScope},
     ApplicationError, DdbApplicationService, PrincipalContext, ResolvedTarget, ResourceIdKind,
 };
-use crate::cmd_flow::{input::DispatchGuard, router::Target};
+use crate::{
+    api::read_model::ThreadView,
+    cmd_flow::{input::DispatchGuard, router::Target},
+};
 
 const MAX_STACK_BYTES: usize = 48 * 1024;
 
 pub(super) struct Inspection {
-    pub(super) control: Arc<OperationControl>,
     service: Arc<DdbApplicationService>,
     guard: Arc<dyn DispatchGuard>,
     global_thread_id: u64,
@@ -28,9 +31,56 @@ pub(super) struct Inspection {
     stop: String,
 }
 
-#[derive(serde::Deserialize)]
-struct Binding {
-    stop: String,
+// Read the original object before a JSON map can collapse duplicate keys.
+// The host owns the typed binding, including when payload.stop is null.
+struct ActionFields;
+
+impl<'de> Visitor<'de> for ActionFields {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an action object with unique fields")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = HashSet::new();
+        let mut stop = None;
+        while let Some(key) = map.next_key::<String>()? {
+            let is_stop = key == "stop";
+            if !fields.insert(key) {
+                return Err(M::Error::custom("duplicate action field"));
+            }
+            if is_stop {
+                stop = Some(map.next_value::<String>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(stop)
+    }
+}
+
+fn current_stop(
+    service: &DdbApplicationService,
+    thread: &str,
+    view: &ThreadView,
+) -> Result<v2::ResourceVersion, ApplicationError> {
+    if view.status != "stopped" {
+        return Err(stale());
+    }
+    let target = v2::Target {
+        selector: Some(Selector::Thread(v2::ThreadTarget {
+            thread_id: thread.to_owned(),
+        })),
+    };
+    let (_, state) = service
+        .projection()
+        .execution_state(target, std::slice::from_ref(view))?
+        .ok_or_else(stale)?;
+    Ok(v2::ResourceVersion {
+        resource_id: state.execution_state_id,
+        revision: state.revision,
+    })
 }
 
 fn stale() -> ApplicationError {
@@ -46,7 +96,8 @@ impl Inspection {
         principal: &PrincipalContext,
         invocation: &ExtensionInvocation,
         resolved: &ResolvedTarget,
-        deadline: tokio::time::Instant,
+        preconditions: Option<&v2::Preconditions>,
+        control: Arc<OperationControl>,
     ) -> Result<Self, ApplicationError> {
         if !principal.allows(v2::PermissionScope::Read) {
             return Err(ApplicationError::new(
@@ -70,14 +121,35 @@ impl Inspection {
                 "inspection requires JSON",
             ));
         };
-        // Serde otherwise permits a positional array when decoding a struct.
-        // Decoding the struct directly also rejects duplicate stop fields.
-        let Binding { stop } = serde_json::from_str::<Binding>(json)
-            .ok()
-            .filter(|binding| json.trim_start().starts_with('{') && !binding.stop.is_empty())
-            .ok_or_else(|| {
-                ApplicationError::invalid("payload.stop", "expected a nonempty stop identifier")
-            })?;
+        let legacy = serde::Deserializer::deserialize_map(
+            &mut serde_json::Deserializer::from_str(json),
+            ActionFields,
+        )
+        .map_err(|_| {
+            ApplicationError::invalid(
+                "payload",
+                "expected a JSON object with unique fields and a string stop if present",
+            )
+        })?;
+        if let Some(guard) = preconditions.filter(|p| p.resource_version.is_some()) {
+            if guard.server_instance_id.is_none() {
+                return Err(ApplicationError::invalid(
+                    "preconditions.server_instance_id",
+                    "is required with an execution state version",
+                ));
+            }
+            if legacy.is_some() {
+                return Err(ApplicationError::invalid(
+                    "payload.stop",
+                    "cannot accompany an execution state version",
+                ));
+            }
+        } else if legacy.as_deref().is_none_or(str::is_empty) {
+            return Err(ApplicationError::invalid(
+                "preconditions.resource_version",
+                "inspection requires an execution state version or legacy payload.stop",
+            ));
+        }
         let view = service
             .queries
             .thread_by_id(id.value())
@@ -86,11 +158,18 @@ impl Inspection {
         if resolved.session_ids != [view.session_id] {
             return Err(stale());
         }
-        let control = OperationControl::new(deadline);
+        let current = current_stop(service, &thread.thread_id, &view)?;
+        service.validate_preconditions(
+            preconditions,
+            Some((&current.resource_id, current.revision)),
+        )?;
+        let stop = format!("{}@{}", current.resource_id, current.revision);
+        if legacy.is_some_and(|expected| expected != stop) {
+            return Err(stale());
+        }
         let inspection = Self {
             service: service.clone(),
-            guard: service.stop_read_guard(&view, ReadScope::Operation(control.clone())),
-            control,
+            guard: service.stop_read_guard(&view, ReadScope::Operation(control)),
             global_thread_id: id.value(),
             session: service
                 .ids
@@ -109,26 +188,16 @@ impl Inspection {
             .thread_by_id(self.global_thread_id)
             .await
             .ok_or_else(stale)?;
-        if view.status != "stopped"
-            || self
-                .service
-                .ids
-                .encode(ResourceIdKind::Session, view.session_id)?
-                != self.session
+        if self
+            .service
+            .ids
+            .encode(ResourceIdKind::Session, view.session_id)?
+            != self.session
         {
             return Err(stale());
         }
-        let target = v2::Target {
-            selector: Some(Selector::Thread(v2::ThreadTarget {
-                thread_id: self.thread.clone(),
-            })),
-        };
-        let (_, state) = self
-            .service
-            .projection()
-            .execution_state(target, &[view])?
-            .ok_or_else(stale)?;
-        if self.stop != format!("{}@{}", state.execution_state_id, state.revision) {
+        let current = current_stop(&self.service, &self.thread, &view)?;
+        if self.stop != format!("{}@{}", current.resource_id, current.revision) {
             return Err(stale());
         }
         self.guard.check().await.map_err(|_| stale())
