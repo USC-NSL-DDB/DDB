@@ -602,6 +602,7 @@ class ProcessMonitor(object):
 
 class Bridge(object):
     def __init__(self, debugger, channel_id):
+        self.readers = {}
         self.debugger = debugger
         self.emitter = Emitter(channel_id)
         self.monitor = ProcessMonitor(debugger, self.emitter)
@@ -697,6 +698,8 @@ class Bridge(object):
             "-thread-select": self._thread_select,
             "-thread-info": self._thread_info,
             "-list-thread-groups": self._thread_groups,
+            "-ddb-install-reader": self._install_reader,
+            "-ddb-read-fields": self._read_fields,
             "-stack-list-frames": self._stack_frames,
             "-stack-list-variables": self._stack_variables,
             "-data-list-register-names": self._register_names,
@@ -761,6 +764,30 @@ class Bridge(object):
         if not thread or not thread.IsValid():
             raise RuntimeError("no LLDB thread is selected")
         return thread
+
+    def _install_reader(self, arguments):
+        import re
+        name, minimum, source = arguments
+        version = re.search(r"lldb version (\d+)", self.debugger.GetVersionString())
+        if not version or int(version[1]) < int(minimum) or name in self.readers:
+            raise ValueError("Duplicate reader or unsupported LLDB version")
+        namespace = {"__name__": name}
+        exec(compile(bytes.fromhex(source), name, "exec"), namespace)
+        if not callable(namespace.get("read")):
+            raise ValueError("Expected read(frame, path)")
+        self.readers[name] = namespace["read"]
+        return "done", None
+
+    def _read_fields(self, arguments):
+        frame, args = self._frame_and_arguments(arguments)
+        if (not 3 <= len(args) <= 10 or not args[1].startswith("@")
+                or frame.GetFrameID() != 0 or frame.GetFunctionName() != args[0]):
+            raise ValueError("Expected named top frame, reader and 1 to 8 paths")
+        reader = self.readers[args[1][1:]]
+        result = {"function": args[0]}
+        for i, path in enumerate(args[2:]):
+            result[f"v{i}"] = str(reader(frame, path))
+        return "done", result
 
     def _frame_and_arguments(self, arguments):
         arguments = list(arguments)

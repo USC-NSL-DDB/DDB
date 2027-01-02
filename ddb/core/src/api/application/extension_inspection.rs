@@ -223,17 +223,12 @@ impl InvocationServices for Inspection {
         let unavailable =
             || ProviderError::new(ProviderErrorKind::Unavailable, "frame fields unavailable");
         self.ensure_current().await.map_err(|_| unavailable())?;
-        let paths = fields
-            .paths()
-            .values()
-            .map(|parts| parts.join("."))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let command = format!(
-            "-ddb-read-fields --thread {} --frame 0 {} {paths}",
+        let command = crate::debugger::operations::read_fields(
+            &self.service.config.conf.debugger,
             self.global_thread_id,
-            fields.function()
-        );
+            fields,
+        )
+        .map_err(|_| unavailable())?;
         let target = Target::Thread(crate::state::GlobalThreadId::new(self.global_thread_id));
         let (guard, _lease) = leased_guard(self.guard.clone());
         let outcome = self

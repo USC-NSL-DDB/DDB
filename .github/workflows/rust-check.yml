@@ -257,6 +257,10 @@ jobs:
           cargo build -p ddb
           DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/gdb_pipe_loss.py
 
+      - name: Verify installed GDB and LLDB readers through the public API
+        working-directory: ddb
+        run: DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/debugger_readers.py
+
       - name: Verify literal debugger source directories
         working-directory: ddb
         run: |

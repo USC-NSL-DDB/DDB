@@ -56,6 +56,9 @@ impl LldbBackend {
             config.conf.debugger.eager_stack_warmup
         ));
 
+        commands.extend(crate::debugger::operations::install_readers(
+            &config.conf.debugger.lldb,
+        )?);
         for script in &plugin_bootstrap.scripts {
             commands.push(Self::console_command(&format!(
                 "command script import {}",

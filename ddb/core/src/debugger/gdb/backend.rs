@@ -59,6 +59,9 @@ impl GdbBackend {
             "source {}",
             CORE_GDB_RUNTIME_ASSET.output_path().to_string_lossy()
         )));
+        for command in crate::debugger::operations::install_readers(&config.conf.debugger.gdb)? {
+            builder.add(GdbCmd::Plain(command));
+        }
         // GDB must retain the policy if DDB dies before sending shutdown commands.
         builder.add(GdbCmd::ConsoleExec(format!(
             "set ddb-on-exit {}",

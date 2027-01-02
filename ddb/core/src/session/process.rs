@@ -150,6 +150,11 @@ impl SessionProcess {
     }
 
     async fn execute_bootstrap_command(handle: &SessionHandle, command: String) -> Result<()> {
+        let description = if command.starts_with("-ddb-install-reader ") {
+            "install debugger reader"
+        } else {
+            command.trim()
+        };
         let response = handle
             .execute(SessionCommand {
                 command: command.clone(),
@@ -158,7 +163,7 @@ impl SessionProcess {
                 metadata: Default::default(),
             })
             .await
-            .with_context(|| format!("debugger bootstrap command failed: {}", command.trim()))?;
+            .with_context(|| format!("debugger bootstrap command failed: {}", description))?;
         if response.get_message() == "error" {
             let detail = response
                 .get_payload()
@@ -167,7 +172,7 @@ impl SessionProcess {
                 .unwrap_or("debugger returned an error without a message");
             anyhow::bail!(
                 "debugger rejected bootstrap command '{}': {}",
-                command.trim(),
+                description,
                 detail
             );
         }
