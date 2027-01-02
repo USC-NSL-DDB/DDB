@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ddb-plugin-sdk"
+version = "0.2.0"
+description = "Standard-library SDK for independently installed DDB providers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "DDB contributors" }]
+
+[project.urls]
+Repository = "https://github.com/USC-NSL-DDB/DDB"
+
+[tool.setuptools]
+py-modules = ["ddb_plugin"]
