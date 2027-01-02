@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
-use bytes::Bytes;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tracing::debug;
 
 use super::{SessionMode, SessionRequest, SessionStart};
@@ -9,7 +8,7 @@ use crate::{
         event::DebuggerEventReducer,
         session_runtime::{CompletionConsistency, SessionCommand, SessionHandle, COMMAND_TIMEOUT},
     },
-    common::Config,
+    common::{config::OnExit, Config},
     dbg_ctrl::DebuggerTransportHandle,
     debugger::{DebuggerBackend, DebuggerSessionContext},
     plugin::FrameworkPlugin,
@@ -175,11 +174,8 @@ impl SessionProcess {
 
         debug!(sid = self.sid, "shutting down debugger session process");
         let mut first_error = None;
-        if self.transport.is_open() && self.runtime.is_some() {
-            let shutdown_commands = self.backend.shutdown_commands(&self.request.on_exit);
-            if let Err(error) = self.write(shutdown_commands).await {
-                first_error = Some(error.context("Failed to shut down debugger"));
-            }
+        if let Some(runtime) = self.runtime.as_ref().filter(|_| self.transport.is_open()) {
+            first_error = self.request_shutdown(runtime).await.err();
 
             let mut retries = 0;
             while self.transport.is_open() && retries < 10 {
@@ -208,12 +204,48 @@ impl SessionProcess {
         }
     }
 
-    async fn write(&self, command: impl Into<Bytes>) -> Result<()> {
-        self.runtime
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("session runtime is not started"))?
-            .write_raw(command)
-            .await
+    async fn request_shutdown(&self, runtime: &SessionHandle) -> Result<()> {
+        if !matches!(
+            (&self.request.mode, &self.request.on_exit),
+            (
+                SessionMode::Local(SessionStart::GdbPipe { .. }),
+                OnExit::DETACH
+            )
+        ) {
+            return runtime
+                .write_raw(self.backend.shutdown_commands(&self.request.on_exit))
+                .await
+                .context("Failed to shut down debugger");
+        }
+
+        // The model is already retired. Require GDB's correlated detach
+        // result before exit, even if the target was running when removed.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let lease = runtime.exclusive().await?;
+            let response = lease
+                .execute(SessionCommand {
+                    command: "-target-detach".into(),
+                    thread_id: None,
+                    consistency: CompletionConsistency::ProtocolComplete,
+                    metadata: Default::default(),
+                })
+                .await
+                .context("GDB remote detach was not confirmed")?;
+            if response.get_message() != "done" {
+                let detail = response
+                    .get_payload()
+                    .and_then(|payload| payload.get("msg"))
+                    .and_then(|message| message.expect_string_ref().ok())
+                    .unwrap_or(response.get_message());
+                anyhow::bail!("GDB remote detach was not confirmed: {detail}");
+            }
+            runtime
+                .write_raw("-gdb-exit\n")
+                .await
+                .context("GDB exit failed after remote detach")
+        })
+        .await
+        .context("timed out waiting for GDB remote detach and exit")?
     }
 }
 
@@ -230,7 +262,6 @@ mod tests {
     use super::*;
     use crate::{
         cmd_flow::breakpoint::BreakpointEventPublisher,
-        common::config::OnExit,
         connection::{RunningTransport, TransportEvent, TransportRequest},
         dbg_ctrl::{DebuggerTransport, TransportSpec},
         debugger::{
@@ -372,6 +403,88 @@ mod tests {
                 crate::cmd_flow::output_hub::OutputHub::new(Default::default()),
             ),
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipe_shutdown_requires_matching_detach_confirmation_and_always_closes() {
+        for (reply, expected_error) in [
+            (Some("done"), None),
+            (Some(r#"error,msg="still running""#), Some("still running")),
+            (Some("running"), Some("not confirmed")),
+            (None, Some("timed out")),
+        ] {
+            let config = Arc::new(Config::default());
+            let request = SessionRequestBuilder::from_config(&config)
+                .mode(SessionMode::Local(SessionStart::GdbPipe {
+                    argv: vec!["helper".into()],
+                    symbols: String::new(),
+                }))
+                .on_exit(OnExit::DETACH)
+                .transport(TransportSpec::Local)
+                .build()
+                .unwrap();
+            // Start at retirement with a live MI runtime and no model entry.
+            let transport = FailingBootstrapTransport::new();
+            transport.open.store(true, Ordering::Release);
+            let mut process = SessionProcess::new(
+                1,
+                request,
+                Box::new(transport),
+                config.clone(),
+                Arc::new(crate::debugger::gdb::GdbBackend),
+                crate::plugin::resolve_framework_plugin(&config),
+                test_reducer(),
+            );
+            let (requests, rx) = flume::bounded(4);
+            let (tx, events) = flume::bounded(4);
+            let (lifecycle, _terminations) = lifecycle::channel();
+            let (handle, task) = SessionHandle::spawn(
+                1,
+                RunningTransport::new(requests, events),
+                process
+                    .backend
+                    .create_protocol(&DebuggerSessionContext::new()),
+                lifecycle.bind(1),
+                process.reducer.clone(),
+            );
+            process.runtime = Some(handle);
+            process.runtime_task = Some(task);
+            let peer = async {
+                let TransportRequest::Write { data, written } = rx.recv_async().await.unwrap();
+                let token = std::str::from_utf8(&data)
+                    .unwrap()
+                    .strip_suffix("-target-detach\n")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                written.send(Ok(())).unwrap();
+                // A late or untagged response cannot acknowledge this detach.
+                let mut output = format!("^done\n{}^done\n", token + 1);
+                if let Some(reply) = reply {
+                    output.push_str(&format!("{token}^{reply}\n"));
+                }
+                tx.send_async(TransportEvent::Stdout(output.into()))
+                    .await
+                    .unwrap();
+                if expected_error.is_none() {
+                    let TransportRequest::Write { data, written } = rx.recv_async().await.unwrap();
+                    assert_eq!(data.as_ref(), b"-gdb-exit\n");
+                    written.send(Ok(())).unwrap();
+                }
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+                tokio::join!(process.shutdown(), peer)
+            })
+            .await
+            .unwrap();
+            match expected_error {
+                Some(reason) => assert!(result.unwrap_err().to_string().contains(reason)),
+                None => result.unwrap(),
+            }
+            assert!(rx.is_empty());
+            assert!(!process.transport.is_open());
+            assert!(process.runtime.is_none() && process.runtime_task.is_none());
+        }
     }
 
     #[tokio::test]
