@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use std::{sync::Arc, time::Duration};
 use tracing::debug;
 
-use super::{SessionMode, SessionRequest, SessionStart};
+use super::{gdb_pipe::GdbPipe, SessionMode, SessionRequest, SessionStart};
 use crate::{
     cmd_flow::{
         event::DebuggerEventReducer,
@@ -21,6 +21,7 @@ pub struct SessionProcess {
     sid: u64,
     request: SessionRequest,
     transport: DebuggerTransportHandle,
+    remote: Option<GdbPipe>,
     runtime: Option<SessionHandle>,
     runtime_task: Option<tokio::task::JoinHandle<()>>,
     shutdown_complete: bool,
@@ -44,6 +45,7 @@ impl SessionProcess {
             sid,
             request,
             transport,
+            remote: None,
             runtime: None,
             runtime_task: None,
             shutdown_complete: false,
@@ -71,7 +73,12 @@ impl SessionProcess {
         let plugin = self.plugin.as_ref();
         let plugin_bootstrap = plugin.debugger_bootstrap(config);
         let launch_command = backend.build_start_command(self.request.sudo);
-        let context = DebuggerSessionContext::new();
+        let mut context = DebuggerSessionContext::new();
+        if let SessionMode::Local(SessionStart::GdbPipe { argv, .. }) = &self.request.mode {
+            let (endpoint, pipe) = GdbPipe::listen(argv, termination.clone())?;
+            context.gdb_endpoint = Some(endpoint);
+            self.remote = Some(pipe);
+        }
 
         let running = self.transport.launch(&launch_command).await?;
         let (handle, task) = SessionHandle::spawn(
@@ -167,16 +174,36 @@ impl SessionProcess {
         Ok(())
     }
 
+    pub(super) fn confirm_target_exit(&self) {
+        if let Some(pipe) = &self.remote {
+            pipe.confirm_release();
+        }
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         if self.shutdown_complete {
             return Ok(());
         }
 
         debug!(sid = self.sid, "shutting down debugger session process");
-        let mut first_error = None;
-        if let Some(runtime) = self.runtime.as_ref().filter(|_| self.transport.is_open()) {
-            first_error = self.request_shutdown(runtime).await.err();
-
+        let mut first_error = if self
+            .remote
+            .as_ref()
+            .is_some_and(|pipe| !pipe.needs_detach())
+        {
+            None
+        } else if self.remote.as_ref().is_some_and(GdbPipe::exited) {
+            Some(anyhow::anyhow!("GDB remote helper exited before detach"))
+        } else if let Some(runtime) = self.runtime.as_ref().filter(|_| self.transport.is_open()) {
+            self.request_shutdown(runtime).await.err()
+        } else if self.remote.is_some() {
+            Some(anyhow::anyhow!("GDB closed before remote detach"))
+        } else {
+            None
+        };
+        if self.remote.as_ref().is_some_and(GdbPipe::needs_detach) {
+            self.report_unconfirmed().await;
+        } else if self.runtime.is_some() {
             let mut retries = 0;
             while self.transport.is_open() && retries < 10 {
                 tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
@@ -190,6 +217,9 @@ impl SessionProcess {
             }
         }
 
+        if let Some(remote) = self.remote.take() {
+            remote.close().await;
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown().await;
         }
@@ -202,6 +232,18 @@ impl SessionProcess {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    async fn report_unconfirmed(&self) {
+        const WARNING: &str = "GDB remote cleanup is unconfirmed. Verify the original process and its breakpoints before reattaching.";
+        tracing::warn!(sid = self.sid, "{WARNING}");
+        self.reducer
+            .project_stream(
+                self.sid,
+                crate::debugger::protocol::StreamKind::Log,
+                WARNING.into(),
+            )
+            .await;
     }
 
     async fn request_shutdown(&self, runtime: &SessionHandle) -> Result<()> {
@@ -238,6 +280,9 @@ impl SessionProcess {
                     .and_then(|message| message.expect_string_ref().ok())
                     .unwrap_or(response.get_message());
                 anyhow::bail!("GDB remote detach was not confirmed: {detail}");
+            }
+            if let Some(pipe) = &self.remote {
+                pipe.confirm_release();
             }
             runtime
                 .write_raw("-gdb-exit\n")

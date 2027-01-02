@@ -1,5 +1,6 @@
 pub(crate) mod activation;
 pub(crate) mod factory;
+mod gdb_pipe;
 pub(crate) mod lifecycle;
 pub mod process;
 pub(crate) mod supervisor;

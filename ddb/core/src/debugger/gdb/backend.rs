@@ -204,7 +204,7 @@ impl DebuggerBackend for GdbBackend {
         session: &SessionRequest,
         _plugin: &dyn FrameworkPlugin,
         plugin_bootstrap: &FrameworkDebuggerBootstrap,
-        _context: &DebuggerSessionContext,
+        context: &DebuggerSessionContext,
     ) -> Result<DebuggerBootstrapPlan> {
         let mut builder = DbgCmdListBuilder::<GdbCmd>::new();
         self.apply_common_setup(config, session, plugin_bootstrap, &mut builder)?;
@@ -216,7 +216,7 @@ impl DebuggerBackend for GdbBackend {
             SessionMode::Local(SessionStart::Attach(pid)) => {
                 builder.add(GdbCmd::TargetAttach(*pid));
             }
-            SessionMode::Local(SessionStart::GdbPipe { argv, symbols }) => {
+            SessionMode::Local(SessionStart::GdbPipe { symbols, .. }) => {
                 // GDB's default all-stop remote transport cannot detach while
                 // the inferior is running. Keep all-stop semantics for users
                 // while allowing gdbserver to process requests during a run.
@@ -226,14 +226,14 @@ impl DebuggerBackend for GdbBackend {
                 if !symbols.is_empty() {
                     builder.add(GdbCmd::FileExecAndSym(symbols.clone()));
                 }
-                // GDB passes the pipe command to a POSIX shell. Quote every
-                // argument here, before the independent MI string encoding.
-                let command = argv
-                    .iter()
-                    .map(|arg| format!("'{}'", arg.replace('\'', "'\\''")))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                builder.add(GdbCmd::ConsoleExec(format!("target remote | {command}")));
+                let endpoint = context
+                    .gdb_endpoint
+                    .as_ref()
+                    .context("missing GDB remote endpoint")?;
+                builder.add(GdbCmd::ConsoleExec(format!(
+                    "target remote {}",
+                    endpoint.display()
+                )));
             }
             _ => return Err(anyhow!("Invalid mode for remote attach")),
         }
@@ -310,7 +310,7 @@ mod tests {
     };
 
     #[test]
-    fn pipe_attach_quotes_argv_and_loads_symbols_before_connecting() {
+    fn pipe_attach_loads_symbols_and_connects_only_to_the_supervised_endpoint() {
         let config = Config::default();
         let plugin = resolve_framework_plugin(&config);
         let request = SessionRequestBuilder::from_config(&config)
@@ -321,13 +321,15 @@ mod tests {
             .transport(TransportSpec::Local)
             .build()
             .unwrap();
+        let mut context = DebuggerSessionContext::new();
+        context.gdb_endpoint = Some("/tmp/ddb-example/gdb".into());
         let plan = GdbBackend
             .build_remote_attach_commands(
                 &config,
                 &request,
                 plugin.as_ref(),
                 &plugin.debugger_bootstrap(&config),
-                &DebuggerSessionContext::for_test("0123456789abcdef0123456789abcdef"),
+                &context,
             )
             .unwrap();
         let pos = plan
@@ -347,7 +349,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(command, r"target remote | 'my helper' 'a'\''b' '$HOME' ''");
+        assert_eq!(command, "target remote /tmp/ddb-example/gdb");
         assert!(!plan.commands.iter().any(|s| s.contains("-target-attach")));
     }
 

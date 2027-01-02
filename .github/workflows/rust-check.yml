@@ -251,6 +251,12 @@ jobs:
         working-directory: ddb
         run: cargo test --workspace --all-targets
 
+      - name: Verify remote helper loss at a GDB stop
+        working-directory: ddb
+        run: |
+          cargo build -p ddb
+          DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/gdb_pipe_loss.py
+
       - name: Verify literal debugger source directories
         working-directory: ddb
         run: |
