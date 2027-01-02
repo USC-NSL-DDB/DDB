@@ -185,6 +185,17 @@ impl DdbApplicationService {
         {
             return Ok(response);
         }
+        if self.config.conf.debugger.backend == DebuggerBackendKind::Adapter
+            && matches!(
+                ExecutionAction::try_from(request.action),
+                Ok(ExecutionAction::Signal | ExecutionAction::Jump)
+            )
+        {
+            return Err(ApplicationError::new(
+                DdbErrorCode::Unsupported,
+                "unsupported adapter motion",
+            ));
+        }
         let command = execution_command(&request)?;
         self.validate_preconditions(request.preconditions.as_ref(), None)?;
         let resolved = self
@@ -552,12 +563,25 @@ impl DdbApplicationService {
             .as_ref()
             .ok_or_else(|| ApplicationError::invalid("breakpoint", "is required"))?;
         let (location, properties) = breakpoint_definition(spec)?;
-        if properties.hardware
-            && matches!(self.config.conf.debugger.backend, DebuggerBackendKind::Lldb)
+        if self.config.conf.debugger.backend == DebuggerBackendKind::Adapter
+            && (properties.temporary
+                || properties.ignore_count.is_some()
+                || properties.log_message.is_some())
         {
             return Err(ApplicationError::new(
                 DdbErrorCode::Unsupported,
-                "hardware breakpoints are unavailable through the configured LLDB backend",
+                "unsupported adapter breakpoint options",
+            ));
+        }
+        if properties.hardware
+            && matches!(
+                self.config.conf.debugger.backend,
+                DebuggerBackendKind::Lldb | DebuggerBackendKind::Adapter
+            )
+        {
+            return Err(ApplicationError::new(
+                DdbErrorCode::Unsupported,
+                "hardware breakpoints are unavailable through the configured backend",
             )
             .requiring("breakpoints.hardware"));
         }
@@ -825,6 +849,12 @@ impl DdbApplicationService {
             self.idempotent_response(principal, &scope, request.context.as_ref(), &fingerprint)?
         {
             return Ok(response);
+        }
+        if self.config.conf.debugger.backend == DebuggerBackendKind::Adapter {
+            return Err(ApplicationError::new(
+                DdbErrorCode::Unsupported,
+                "adapter does not provide native caller contexts",
+            ));
         }
         let max_frames = if request.max_frames == 0 {
             DEFAULT_DISTRIBUTED_FRAMES
@@ -2141,7 +2171,10 @@ fn debugger_setting_command(
     request: &ConfigureDebuggerRequest,
     backend: &DebuggerBackendKind,
 ) -> Result<String, ApplicationError> {
-    if matches!(backend, DebuggerBackendKind::Unknown) {
+    if matches!(
+        backend,
+        DebuggerBackendKind::Unknown | DebuggerBackendKind::Adapter
+    ) {
         return Err(ApplicationError::new(
             DdbErrorCode::Unsupported,
             "debugger settings are unsupported by this backend",

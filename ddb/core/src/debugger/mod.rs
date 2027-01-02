@@ -1,3 +1,4 @@
+mod adapter;
 pub mod gdb;
 pub mod lldb;
 pub mod mock;
@@ -167,6 +168,9 @@ pub trait DebuggerBackend: Send + Sync + std::fmt::Debug {
     ) -> Box<dyn protocol::DebuggerProtocol>;
     fn bundled_assets(&self, config: &Config) -> Vec<BundledDebuggerAsset>;
     fn build_start_command(&self, sudo: bool) -> String;
+    fn adapter_program(&self) -> Option<&Path> {
+        None
+    }
     fn build_remote_attach_commands(
         &self,
         config: &Config,
@@ -206,10 +210,11 @@ pub fn resolve_debugger_backend(config: &Config) -> anyhow::Result<Arc<dyn Debug
     let backend: Arc<dyn DebuggerBackend> = match config.conf.debugger.backend {
         DebuggerBackendKind::Gdb => Arc::new(gdb::GdbBackend),
         DebuggerBackendKind::Lldb => Arc::new(lldb::LldbBackend),
+        DebuggerBackendKind::Adapter => Arc::new(adapter::Adapter::load(config)?),
         DebuggerBackendKind::Mock => Arc::new(mock::MockBackend),
         DebuggerBackendKind::Unknown => {
             anyhow::bail!(
-                "unsupported debugger backend configured; expected 'gdb', 'lldb', or 'mock'"
+                "unsupported debugger backend configured; expected 'gdb', 'lldb', 'adapter', or 'mock'"
             )
         }
     };
@@ -222,7 +227,7 @@ pub fn resolve_debugger_backend(config: &Config) -> anyhow::Result<Arc<dyn Debug
 /// lazy behavior.
 pub async fn preflight_debugger_backend(backend: &dyn DebuggerBackend) -> Result<()> {
     let executable = backend.name();
-    if executable == "mock" {
+    if matches!(executable, "mock" | "adapter") {
         return Ok(());
     }
 

@@ -9,6 +9,9 @@ pub type DebuggerTransportHandle = Box<dyn DebuggerTransport>;
 #[async_trait]
 pub trait DebuggerTransport: Debug + Sync + Send {
     async fn launch(&mut self, cmd: &str) -> Result<RunningTransport>;
+    async fn launch_adapter(&mut self, _path: &std::path::Path) -> Result<RunningTransport> {
+        anyhow::bail!("installed adapters require a local transport")
+    }
     fn is_open(&self) -> bool;
     async fn close(&mut self) -> Result<()>;
 }

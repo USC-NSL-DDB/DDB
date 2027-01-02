@@ -10,10 +10,8 @@ use crate::{
     session::{SessionMode, SessionRequest, SessionStart},
 };
 
-use super::{
-    protocol::{encode_request, LldbJsonProtocol},
-    runtime::{lldb_start_command, LLDB_BRIDGE_ASSET},
-};
+use super::runtime::{lldb_start_command, LLDB_BRIDGE_ASSET};
+use crate::debugger::protocol::json::{encode_request, JsonProtocol};
 
 #[derive(Debug, Default)]
 pub struct LldbBackend;
@@ -133,7 +131,7 @@ impl DebuggerBackend for LldbBackend {
     }
 
     fn create_protocol(&self, context: &DebuggerSessionContext) -> Box<dyn DebuggerProtocol> {
-        Box::new(LldbJsonProtocol::new(context.channel_id()))
+        Box::new(JsonProtocol::new(context.channel_id()))
     }
 
     fn bundled_assets(&self, _config: &Config) -> Vec<BundledDebuggerAsset> {

@@ -80,7 +80,15 @@ impl SessionProcess {
             self.remote = Some(pipe);
         }
 
-        let running = self.transport.launch(&launch_command).await?;
+        let running = if let Some(path) = backend.adapter_program() {
+            anyhow::ensure!(
+                !self.request.sudo && matches!(self.request.mode, SessionMode::Local(_)),
+                "installed adapters require a local unprivileged transport"
+            );
+            self.transport.launch_adapter(path).await?
+        } else {
+            self.transport.launch(&launch_command).await?
+        };
         let (handle, task) = SessionHandle::spawn(
             self.sid,
             running,
@@ -203,6 +211,10 @@ impl SessionProcess {
             self.request_shutdown(runtime).await.err()
         } else if self.remote.is_some() {
             Some(anyhow::anyhow!("GDB closed before remote detach"))
+        } else if self.backend.adapter_program().is_some() && self.runtime.is_some() {
+            Some(anyhow::anyhow!(
+                "adapter closed before disconnect confirmation"
+            ))
         } else {
             None
         };
@@ -252,6 +264,23 @@ impl SessionProcess {
     }
 
     async fn request_shutdown(&self, runtime: &SessionHandle) -> Result<()> {
+        if self.backend.adapter_program().is_some() {
+            let command = self.backend.shutdown_commands(&self.request.on_exit);
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                runtime.execute(SessionCommand {
+                    command,
+                    thread_id: None,
+                    consistency: CompletionConsistency::ProtocolComplete,
+                    metadata: Default::default(),
+                }),
+            )
+            .await
+            .context("adapter disconnect timed out")?
+            .context("adapter disconnect unconfirmed")?;
+            anyhow::ensure!(reply.get_message() == "done", "adapter rejected disconnect");
+            return Ok(());
+        }
         if !matches!(
             (&self.request.mode, &self.request.on_exit),
             (
