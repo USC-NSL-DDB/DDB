@@ -54,20 +54,21 @@ class PipeLoss(unittest.TestCase):
             (path / "credentials").chmod(0o600)
             # A function symbol beyond the executable mapping lets GDB resolve
             # the location but prevents gdbserver from inserting the trap.
+            # Keep the basename for systems where sleep is a multicall binary.
             subprocess.run(
                 [
                     "objcopy",
                     "--add-symbol",
-                    "unmapped=.text:0x200000,global,function",
+                    "unmapped=.text:0x10000000,global,function",
                     "/bin/sleep",
-                    path / "symbols",
+                    path / "sleep",
                 ],
                 check=True,
             )
             peer = session("peer")
-            peer["binary_path"] = str(path / "symbols")
+            peer["binary_path"] = str(path / "sleep")
             peer["gdb_remote_pipe"][2] = peer["gdb_remote_pipe"][2].replace(
-                "/bin/sleep", "./symbols"
+                "/bin/sleep", "./sleep"
             )
             (path / "config.json").write_text(
                 json.dumps(
