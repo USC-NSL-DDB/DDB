@@ -319,6 +319,13 @@ Only use trusted configurations and helpers. GDB runs each pipe through a
 shell with each argument individually quoted. DDB rejects multiline arguments,
 sudo, binary launch, other debugger backends and kill-on-exit in this mode.
 
+For remote interrupts, DDB asks a supporting stub to stop all threads of
+the selected process (`vCont;t`). This works for PID 1 and processes without
+a matching process group. If GDB lacks Python packet support or the stub
+does not advertise the stop action, DDB uses GDB's normal interrupt, which
+can time out on these targets. A rejected stop request fails immediately.
+DDB waits for a debugger stop event before reporting success.
+
 ## Follow a group of GDB targets
 
 Use this mode only when you intend to attach to every matching instance,

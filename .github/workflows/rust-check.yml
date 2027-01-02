@@ -231,12 +231,15 @@ jobs:
 
       - name: Install debugger test dependencies
         timeout-minutes: 5
-        run: bash ddb/tools/install-ci-packages.sh gdb lldb libfaketime protobuf-compiler libprotobuf-dev
+        run: bash ddb/tools/install-ci-packages.sh gdb gdbserver lldb libfaketime protobuf-compiler libprotobuf-dev
 
       - name: Setup cached Rust toolchain
         uses: ./.github/actions/setup-rust-ci
         with:
           cache-scope: rust-tests
+
+      - name: Verify GDB remote interrupt and detach
+        run: python3 ddb/core/tests/gdb_remote_interrupt.py
 
       - name: Run LLDB bridge unit tests
         run: python3 ddb/core/tests/lldb_breakpoint_options.py
