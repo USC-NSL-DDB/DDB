@@ -87,7 +87,8 @@ impl ApplicationServices {
             command_executor.clone(),
             SourceResolutionPolicy::configured(),
         );
-        let mut installed = crate::plugin::host::load(&config.conf.plugins, &shutdown).await?;
+        let mut installed =
+            crate::plugin::host::load(&config.conf.plugins, &shutdown, &runtime_model).await?;
         let sources = crate::plugin::host::Sources::stage(&config.conf.plugins)?;
         let mut membership = None;
         if let Some(source) = sources.observations {

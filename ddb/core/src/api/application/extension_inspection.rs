@@ -137,6 +137,15 @@ impl Inspection {
 
 #[async_trait::async_trait]
 impl InvocationServices for Inspection {
+    fn stop_binding(&self) -> Option<Value> {
+        Some(json!({
+            "server": self.service.server_instance_id(),
+            "session": self.session,
+            "thread": self.thread,
+            "stop": self.stop,
+        }))
+    }
+
     async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError> {
         if !(1..=32).contains(&limit) {
             return Err(ProviderError::new(
