@@ -29,6 +29,7 @@ pub(crate) enum SessionCommandFailureKind {
     ResponseTimeout,
     ResponseFailed,
     DebuggerRejected,
+    BreakpointInsertionFailed,
     ExecutionFailed,
     StaleExecution,
 }

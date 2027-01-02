@@ -154,10 +154,17 @@ impl CommandPortError {
         let mut failures = Vec::new();
         for response in completion.get_responses() {
             if response.get_message() == "error" {
-                failures.push(SessionCommandFailure::new(
-                    response.get_sid(),
-                    SessionCommandFailureKind::DebuggerRejected,
-                ));
+                let kind = match response
+                    .get_payload()
+                    .and_then(|d| d.get("ddb-error"))
+                    .and_then(|v| v.expect_string_ref().ok())
+                {
+                    Some("breakpoint-insertion") => {
+                        SessionCommandFailureKind::BreakpointInsertionFailed
+                    }
+                    _ => SessionCommandFailureKind::DebuggerRejected,
+                };
+                failures.push(SessionCommandFailure::new(response.get_sid(), kind));
             } else {
                 successes.push(response.clone());
             }

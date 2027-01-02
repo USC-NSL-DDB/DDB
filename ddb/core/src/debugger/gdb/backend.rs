@@ -182,8 +182,10 @@ impl DebuggerBackend for GdbBackend {
         }
     }
 
-    fn create_protocol(&self, _context: &DebuggerSessionContext) -> Box<dyn DebuggerProtocol> {
-        Box::new(super::protocol::GdbMiProtocol::default())
+    fn create_protocol(&self, context: &DebuggerSessionContext) -> Box<dyn DebuggerProtocol> {
+        Box::new(super::protocol::GdbMiProtocol::new(
+            context.gdb_endpoint.is_some(),
+        ))
     }
 
     fn bundled_assets(&self, config: &Config) -> Vec<BundledDebuggerAsset> {
