@@ -3,6 +3,7 @@
 mod artifact;
 mod duplex;
 mod source;
+mod subscription;
 pub(crate) use source::{Attachment, Role, Source, Sources};
 
 fn isolated(path: &std::path::Path, dir: &std::path::Path) -> tokio::process::Command {
@@ -68,6 +69,8 @@ pub(crate) struct Package {
     path: PathBuf,
     #[serde(default = "default_protocol")]
     protocol: u32,
+    #[serde(default)]
+    execution_tags: BTreeSet<String>,
     sha256: String,
     #[serde(default = "default_roles")]
     roles: BTreeSet<Role>,
@@ -114,12 +117,18 @@ struct ActionSpec {
     response: Value,
 }
 
+pub(crate) struct Loaded {
+    pub providers: Vec<Arc<dyn ExtensionProvider>>,
+    pub subscriptions: subscription::Subscriptions,
+}
+
 pub(crate) async fn load(
     packages: &[Package],
     shutdown: &ShutdownCtrl,
     model: &Arc<crate::state::RuntimeModel>,
-) -> Result<Vec<Arc<dyn ExtensionProvider>>> {
+) -> Result<Loaded> {
     ensure!(packages.len() <= 16, "too many installed plugins");
+    let mut subscriptions = subscription::Subscriptions::default();
     let mut names = BTreeSet::new();
     let mut providers: Vec<Arc<dyn ExtensionProvider>> = Vec::new();
     for package in packages {
@@ -132,6 +141,17 @@ pub(crate) async fn load(
         ensure!(
             package.protocol == 1 || package.roles.contains(&Role::Actions),
             "v2 requires the actions role"
+        );
+        ensure!(
+            package.execution_tags.is_empty()
+                || (package.protocol == 2
+                    && package
+                        .execution_tags
+                        .iter()
+                        .all(|tag| !tag.trim().is_empty())
+                    && (!package.execution_tags.contains("*")
+                        || package.execution_tags.len() == 1)),
+            "expected v2 session tags or a single wildcard"
         );
         if !package.roles.contains(&Role::Actions) {
             continue;
@@ -151,9 +171,16 @@ pub(crate) async fn load(
                 .insert(provider.descriptor.extension_id.clone(), sink);
             providers.push(Arc::new(provider));
         }
-        router.start(peer, Arc::downgrade(model));
+        let updates = registration
+            .subscriptions
+            .contains("execution")
+            .then(|| subscriptions.register(package.execution_tags.clone()));
+        router.start(peer, Arc::downgrade(model), updates);
     }
-    Ok(providers)
+    Ok(Loaded {
+        providers,
+        subscriptions,
+    })
 }
 
 struct Action {

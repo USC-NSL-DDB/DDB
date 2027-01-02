@@ -2386,7 +2386,7 @@ impl DdbApplicationService {
         })
     }
 
-    pub(super) fn projection(&self) -> ProjectionContext<'_> {
+    pub(crate) fn projection(&self) -> ProjectionContext<'_> {
         ProjectionContext::new(&self.ids, &self.resources, self.config.as_ref())
     }
 
