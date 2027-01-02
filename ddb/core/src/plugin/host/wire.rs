@@ -21,7 +21,7 @@ use super::{
     Package, Registration,
 };
 
-const MAX_BYTES: usize = 65536;
+pub(super) const MAX_BYTES: usize = 65536;
 pub(super) const DEADLINE: Duration = Duration::from_secs(5);
 
 struct Worker {

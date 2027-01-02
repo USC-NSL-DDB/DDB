@@ -2450,7 +2450,7 @@ impl DdbApplicationService {
             extension
                 .actions
                 .iter()
-                .any(|action| registry.requires_stopped_thread(&extension.extension_id, &action.id))
+                .any(|action| registry.cancellable(&extension.extension_id, &action.id))
         }) {
             capabilities
                 .cancellable_operation_kinds

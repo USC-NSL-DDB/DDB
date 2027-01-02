@@ -1121,6 +1121,96 @@ serve("lab.probe","1",[
 }
 
 #[test]
+fn cancelling_an_ordinary_action_releases_its_worker_and_preserves_a_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, sha) = install_python_plugin(
+        dir.path(),
+        r#"
+from threading import Event, Lock
+from ddb_plugin import Action, Provider, serve
+resource, released = Lock(), Event()
+schema = {"type":"object"}
+
+def start(runtime):
+    global publish
+    publish = runtime.publish
+
+def work(invocation, _):
+    with resource:
+        publish("lab.cancel.worker", {"status":"waiting"})
+        if not invocation.cancelled.wait(timeout=4):
+            raise TimeoutError()
+    released.set()
+    return {"late": True}
+
+def check(invocation, _):
+    publish("lab.cancel.sibling", {"status":"waiting"})
+    return {"released": released.wait(timeout=4) and not resource.locked()}
+
+def provider(name, handler):
+    action = Action("run", "Run", schema, schema, handler)
+    return Provider("lab.cancel." + name, name, name, schema, {}, (action,))
+
+serve("lab.cancel", "1", [provider("worker", work), provider("sibling", check)],
+      protocol=2, on_start=start)
+"#,
+    );
+    let config = json!([{
+        "id":"lab.cancel", "path":path, "sha256":sha, "protocol":2, "services":[]
+    }]);
+    let mut ddb =
+        DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
+    ddb.wait_for_sessions_len(1);
+    ddb.wait_for_stdout_count("*stopped", 1);
+    let start = |provider: &str| {
+        let (status, admission) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerControlService", "InvokeExtensionAction"),
+            &json!({
+                "context":{"idempotencyKey":provider}, "target":{"broadcast":{}},
+                "extensionId":provider, "actionId":"run",
+                "payload":{"extensionId":provider, "schemaVersion":"1",
+                    "schemaUri":format!("urn:ddb:{provider}:run:request"),
+                    "mediaType":"application/json", "payloadJson":"{}"}
+            }),
+            V2_TEST_CONTROL_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK, "{admission}");
+        assert_eq!(admission["operation"]["cancellable"], true);
+        wait_for_extension(&ddb, provider, "waiting");
+        admission["operation"]["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // Both handlers have started in the same package before cancellation.
+    let worker = start("lab.cancel.worker");
+    let sibling = start("lab.cancel.sibling");
+    let (status, response) = ddb.api_post_json_with_bearer(
+        &rpc("DebuggerControlService", "CancelOperation"),
+        &json!({
+            "context":{"idempotencyKey":"cancel-worker"},
+            "target":{"operation":{"operationId":worker}}
+        }),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["operation"]["state"], "OPERATION_STATE_CANCELLED");
+    let completed = wait_for_terminal_operation(&ddb, &sibling, V2_TEST_CONTROL_TOKEN);
+    assert_eq!(
+        completed["state"], "OPERATION_STATE_COMPLETED",
+        "{completed}"
+    );
+    let payload = &completed["result"]["extensionAction"]["payload"]["payloadJson"];
+    assert_eq!(
+        serde_json::from_str::<Value>(payload.as_str().unwrap()).unwrap(),
+        json!({"released":true})
+    );
+    let cancelled = wait_for_terminal_operation(&ddb, &worker, V2_TEST_CONTROL_TOKEN);
+    assert_eq!(cancelled["state"], "OPERATION_STATE_CANCELLED");
+    assert!(cancelled["result"].is_null());
+}
+
+#[test]
 fn passive_plugin_tracks_native_stop_and_resume_without_debugger_services() {
     use support::{build_real_loop_example, real_test_guard, BinarySessionSpec};
 

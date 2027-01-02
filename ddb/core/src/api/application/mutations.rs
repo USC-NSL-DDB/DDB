@@ -37,6 +37,7 @@ use crate::{
 };
 
 use super::extension_inspection::Inspection;
+use super::operation_store::OperationControl;
 use super::service::StopFrameKey;
 use super::{
     ApplicationError, CommandPortError, DdbApplicationService, PrincipalContext, RequestScope,
@@ -147,6 +148,7 @@ struct ExtensionOperationTask {
     session_ids: Vec<u64>,
     registry: Arc<ExtensionRegistry>,
     invocation: ExtensionInvocation,
+    control: Arc<OperationControl>,
     inspection: Option<Inspection>,
 }
 
@@ -922,6 +924,7 @@ impl DdbApplicationService {
                     .resolve(request.target.as_ref(), TargetPurpose::Command),
             )
             .await??;
+        let control = OperationControl::new(scope.bounded_deadline(EXTENSION_TIMEOUT)?);
         let inspection = if inspect {
             Some(
                 scope
@@ -931,7 +934,7 @@ impl DdbApplicationService {
                         &invocation,
                         &resolved,
                         request.preconditions.as_ref(),
-                        scope.bounded_deadline(EXTENSION_TIMEOUT)?,
+                        Arc::clone(&control),
                     ))
                     .await??,
             )
@@ -951,7 +954,9 @@ impl DdbApplicationService {
             resolved.resolved_target_count,
             &resolved.session_ids,
             &resolved_group_ids,
-            inspection.as_ref().map(|binding| binding.control.clone()),
+            registry
+                .cancellable(&invocation.extension_id, &invocation.action_id)
+                .then(|| Arc::clone(&control)),
             &fingerprint,
         )?;
         if admission.newly_admitted {
@@ -963,6 +968,7 @@ impl DdbApplicationService {
                 session_ids: resolved.session_ids,
                 registry,
                 invocation,
+                control,
                 inspection,
             };
             tokio::spawn(async move {
@@ -1336,6 +1342,7 @@ impl DdbApplicationService {
             session_ids,
             registry,
             invocation,
+            control,
             inspection,
         } = task;
         let running = match self.operations.mark_running(&operation_id) {
@@ -1344,10 +1351,7 @@ impl DdbApplicationService {
         };
         let _ = self.publish_operation(&running);
 
-        let deadline = inspection.as_ref().map_or_else(
-            || tokio::time::Instant::now() + EXTENSION_TIMEOUT,
-            |inspection| inspection.control.deadline,
-        );
+        let deadline = control.deadline;
         let invoke = async {
             let result = if let Some(inspection) = &inspection {
                 inspection.ensure_current().await?;
@@ -1363,11 +1367,7 @@ impl DdbApplicationService {
         };
         let result = tokio::select! {
             biased;
-            _ = async {
-                if let Some(inspection) = &inspection {
-                    inspection.control.cancelled().await;
-                }
-            }, if inspection.is_some() => return,
+            _ = control.cancelled() => return,
             _ = tokio::time::sleep_until(deadline) => Err(ApplicationError::deadline_exceeded()),
             result = invoke => {
                 if tokio::time::Instant::now() >= deadline {
