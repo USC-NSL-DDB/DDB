@@ -215,6 +215,59 @@ impl InvocationServices for Inspection {
         }))
     }
 
+    async fn read_fields(
+        &self,
+        fields: &ddb_api_extension::FrameFields,
+    ) -> Result<Value, ProviderError> {
+        use crate::debugger::protocol::Value as NativeValue;
+        let unavailable =
+            || ProviderError::new(ProviderErrorKind::Unavailable, "frame fields unavailable");
+        self.ensure_current().await.map_err(|_| unavailable())?;
+        let paths = fields
+            .paths()
+            .values()
+            .map(|parts| parts.join("."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let command = format!(
+            "-ddb-read-fields --thread {} --frame 0 {} {paths}",
+            self.global_thread_id,
+            fields.function()
+        );
+        let target = Target::Thread(crate::state::GlobalThreadId::new(self.global_thread_id));
+        let (guard, _lease) = leased_guard(self.guard.clone());
+        let outcome = self
+            .service
+            .command_port
+            .execute_guarded_read(&command, target, guard)
+            .await
+            .map_err(|_| unavailable())?;
+        self.ensure_current().await.map_err(|_| unavailable())?;
+        let payload = super::debugger_reads::single_done_payload(&outcome, "frame fields")
+            .map_err(|_| unavailable())?
+            .as_map();
+        let Some(NativeValue::String(function)) = payload.get("function") else {
+            return Err(unavailable());
+        };
+        if function != fields.function() {
+            return Err(unavailable());
+        }
+        let mut values = serde_json::Map::new();
+        for (i, name) in fields.paths().keys().enumerate() {
+            let Some(NativeValue::String(number)) = payload.get(&format!("v{i}")) else {
+                return Err(unavailable());
+            };
+            if number.parse::<i64>().is_err() && number.parse::<u64>().is_err() {
+                return Err(unavailable());
+            }
+            values.insert(name.clone(), Value::String(number.clone()));
+        }
+        let mut result = self.stop_binding().ok_or_else(unavailable)?;
+        result["function"] = json!(function);
+        result["values"] = Value::Object(values);
+        Ok(result)
+    }
+
     async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError> {
         if !(1..=32).contains(&limit) {
             return Err(ProviderError::new(

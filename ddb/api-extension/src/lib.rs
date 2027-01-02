@@ -106,6 +106,52 @@ pub enum ProviderErrorKind {
     Failed,
 }
 
+/// A reviewed group of top-frame integer fields. Paths contain only literal
+/// variable and member names, never debugger expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameFields {
+    function: String,
+    paths: BTreeMap<String, Vec<String>>,
+}
+
+impl FrameFields {
+    pub fn new(
+        function: String,
+        paths: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, ProviderError> {
+        fn identifier(s: &str) -> bool {
+            (1..=64).contains(&s.len())
+                && !s.as_bytes()[0].is_ascii_digit()
+                && s.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
+        }
+        if !(1..=256).contains(&function.len())
+            || !function
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_:.".contains(&c))
+            || !(1..=8).contains(&paths.len())
+            || paths.iter().any(|(name, path)| {
+                !identifier(name)
+                    || !(1..=6).contains(&path.len())
+                    || !path.iter().all(|part| identifier(part))
+            })
+        {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "invalid frame field paths",
+            ));
+        }
+        Ok(Self { function, paths })
+    }
+
+    pub fn function(&self) -> &str {
+        &self.function
+    }
+
+    pub fn paths(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.paths
+    }
+}
+
 /// Host-authorized reads bound to a single action, thread and stop.
 /// Providers cannot supply a different target or obtain a debugger handle.
 #[async_trait]
@@ -113,6 +159,14 @@ pub trait InvocationServices: Send + Sync {
     /// Detached identity of the stop pinned by the host, if any.
     fn stop_binding(&self) -> Option<Value> {
         None
+    }
+
+    /// Read all integer fields from the top frame at this exact stop.
+    async fn read_fields(&self, _fields: &FrameFields) -> Result<Value, ProviderError> {
+        Err(ProviderError::new(
+            ProviderErrorKind::Unavailable,
+            "field inspection unavailable",
+        ))
     }
 
     /// Return a detached stack snapshot. The requested limit must be 1..=32.
@@ -1202,5 +1256,36 @@ mod tests {
                 .validate_invocation(&bytes_as_json),
             Err(InvocationError::InvalidPayload(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod frame_field_tests {
+    use super::*;
+
+    #[test]
+    fn only_bounded_literal_paths_can_be_registered() {
+        let fields = |function: &str, path: Vec<&str>| {
+            FrameFields::new(
+                function.into(),
+                BTreeMap::from([("key".into(), path.into_iter().map(String::from).collect())]),
+            )
+        };
+        assert!(fields("Table::find", vec!["point", "_data", "id2"]).is_ok());
+        for bad in [
+            "",
+            "1foo",
+            "x()",
+            "x.y",
+            "x->y",
+            "*ptr",
+            "x\ncontinue",
+            "--frame",
+        ] {
+            assert!(fields("find", vec![bad]).is_err());
+        }
+        assert!(fields("find --thread 1", vec!["x"]).is_err());
+        assert!(fields("find", vec!["x"; 7]).is_err());
+        assert!(fields("find", vec![]).is_err());
     }
 }

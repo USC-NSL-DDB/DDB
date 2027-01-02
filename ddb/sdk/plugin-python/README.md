@@ -32,6 +32,14 @@ Every event is a full replacement. Use `server`, `session`, `thread` and
 view. The SDK keeps at most one waiting snapshot and marks skipped updates
 with `gap` and `resync`. Do not infer individual transitions from a gap.
 
+## Read an approved set of fields
+
+For an action with `services=("read_fields",)`, call
+`invocation.read_fields("request")` while the target is stopped. The host
+checks the configured top-frame function and reads the named integer
+fields together. The result includes the stop binding and a `values`
+dictionary of decimal strings. See the [operator configuration](../../docs/api/installed-plugins.md#read-fields-from-a-stopped-function).
+
 ## Combine providers
 
 - Pass any number of registered providers to the same `serve` call within
@@ -63,7 +71,7 @@ commands from the directory containing the SDK wheel and `plugin/`.
 
 ```sh
 python3 -m pip install --no-index --no-deps --no-compile --target plugin \
-  ./ddb_plugin_sdk-0.2.0-py3-none-any.whl
+  ./ddb_plugin_sdk-0.3.0-py3-none-any.whl
 python3 -m zipapp plugin -p '/usr/bin/python3 -I' -o demo.pyz
 sha256sum demo.pyz
 ```

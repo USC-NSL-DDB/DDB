@@ -2,7 +2,7 @@
 //! future borrows debugger services. Dropping it revokes the grant.
 use super::{
     wire::{self, Peer, DEADLINE},
-    StateSink,
+    Service, StateSink,
 };
 use crate::state::RuntimeModel;
 use anyhow::{ensure, Context, Result};
@@ -10,7 +10,7 @@ use ddb_api_extension::{InvocationServices, ProviderError, ProviderErrorKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
 };
 use tokio::{
@@ -32,6 +32,11 @@ enum Reply {
         call: String,
         limit: u32,
     },
+    ReadFields {
+        epoch: String,
+        call: String,
+        set: String,
+    },
     Result {
         epoch: String,
         call: String,
@@ -48,8 +53,12 @@ enum Reply {
         value: Value,
     },
 }
+enum Read {
+    Frames(u32),
+    Fields(String),
+}
 enum Response {
-    Read(u32),
+    Read(Read),
     Done(Option<Value>),
 }
 struct Slot {
@@ -61,7 +70,7 @@ struct Slot {
 }
 enum Command {
     Start(String, Slot, Value),
-    Frames(String, Option<Value>),
+    Snapshot(String, &'static str, Option<Value>),
     Cancel(String),
 }
 pub(super) struct Connection {
@@ -69,6 +78,7 @@ pub(super) struct Connection {
     live: bool,
     alive: watch::Receiver<bool>,
     capacity: Arc<Semaphore>,
+    field_sets: BTreeMap<String, ddb_api_extension::FrameFields>,
     commands: mpsc::Sender<Command>,
 }
 struct Pending<'a> {
@@ -96,12 +106,17 @@ pub(super) struct Router {
 }
 
 impl Connection {
-    pub(super) fn channel(peer: &Peer, live: bool) -> (Arc<Self>, Router) {
+    pub(super) fn channel(
+        peer: &Peer,
+        live: bool,
+        field_sets: BTreeMap<String, ddb_api_extension::FrameFields>,
+    ) -> (Arc<Self>, Router) {
         let (commands, inbox) = mpsc::channel(QUEUE);
         let connection = Arc::new(Self {
             epoch: peer.epoch.clone(),
             live,
             alive: peer.alive.subscribe(),
+            field_sets,
             capacity: Arc::new(Semaphore::new(if live { MAX_CALLS } else { 1 })),
             commands,
         });
@@ -128,7 +143,7 @@ impl Connection {
         provider: &str,
         action: &str,
         payload: Value,
-        frames: bool,
+        granted: &BTreeSet<Service>,
         services: &dyn InvocationServices,
     ) -> Result<Value, ProviderError> {
         if !self.available() {
@@ -143,7 +158,7 @@ impl Connection {
         let mut message = json!({"type":"invoke","epoch":self.epoch,"call":call,
             "provider":provider,"action":action,"payload":payload});
         if self.live {
-            message["binding"] = if frames {
+            message["binding"] = if !granted.is_empty() {
                 services.stop_binding().ok_or_else(unavailable)?
             } else {
                 Value::Null
@@ -161,7 +176,7 @@ impl Connection {
         let slot = Slot {
             _permit: permit,
             replies,
-            remaining: if !frames {
+            remaining: if granted.is_empty() {
                 0
             } else if self.live {
                 MAX_CALLBACKS
@@ -184,8 +199,18 @@ impl Connection {
             let mut failed = false;
             while let Some(reply) = rx.recv().await {
                 match reply {
-                    Response::Read(limit) => {
-                        let value = services.list_frames(limit).await.ok().filter(|v| {
+                    Response::Read(read) => {
+                        let (kind, snapshot) = match read {
+                            Read::Frames(limit) if granted.contains(&Service::ListFrames) => {
+                                ("frames", services.list_frames(limit).await)
+                            }
+                            Read::Fields(name) if granted.contains(&Service::ReadFields) => {
+                                let fields = self.field_sets.get(&name).ok_or_else(unavailable)?;
+                                ("fields", services.read_fields(fields).await)
+                            }
+                            _ => return Err(unavailable()),
+                        };
+                        let value = snapshot.ok().filter(|v| {
                             let size = v.to_string().len();
                             if size > 48 * 1024 || size > budget {
                                 return false;
@@ -195,7 +220,7 @@ impl Connection {
                         });
                         failed |= value.is_none();
                         self.commands
-                            .try_send(Command::Frames(call.clone(), value))
+                            .try_send(Command::Snapshot(call.clone(), kind, value))
                             .map_err(|_| unavailable())?;
                     }
                     Response::Done(value) => {
@@ -223,14 +248,14 @@ impl Router {
                 self.slots.insert(id, slot);
                 message
             }
-            Command::Frames(call, value) => {
+            Command::Snapshot(call, kind, value) => {
                 let slot = self.slots.get_mut(&call).context("unknown callback")?;
                 slot.reading = false;
                 if let Some(value) = value {
-                    json!({"type":"frames","epoch":self.epoch,"call":call,"value":value})
+                    json!({"type":kind,"epoch":self.epoch,"call":call,"value":value})
                 } else {
                     slot.remaining = 0;
-                    json!({"type":"frames_error","epoch":self.epoch,"call":call})
+                    json!({"type":format!("{kind}_error"),"epoch":self.epoch,"call":call})
                 }
             }
             Command::Cancel(call) => {
@@ -248,6 +273,7 @@ impl Router {
         let epoch = match &reply {
             Reply::Publish { epoch, .. }
             | Reply::ListFrames { epoch, .. }
+            | Reply::ReadFields { epoch, .. }
             | Reply::Error { epoch, .. }
             | Reply::Result { epoch, .. } => epoch,
         };
@@ -271,21 +297,27 @@ impl Router {
                 }
             }
             Reply::ListFrames { call, limit, .. } => {
-                let slot = self.slots.get_mut(&call).context("unknown callback")?;
-                ensure!(
-                    !slot.reading && slot.remaining > 0 && (1..=32).contains(&limit),
-                    "callback outside grant"
-                );
-                slot.remaining -= 1;
-                slot.reading = true;
-                if slot.cancel_deadline.is_none() {
-                    // A dropped receiver has revoked the grant. Its cancel
-                    // command may still be in the inbox.
-                    let _ = slot.replies.try_send(Response::Read(limit));
-                }
+                ensure!((1..=32).contains(&limit), "invalid frame limit");
+                self.read(&call, Read::Frames(limit))?;
             }
+            Reply::ReadFields { call, set, .. } => self.read(&call, Read::Fields(set))?,
             Reply::Result { call, value, .. } => self.finish(call, Some(value))?,
             Reply::Error { call, .. } => self.finish(call, None)?,
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, call: &str, request: Read) -> Result<()> {
+        let slot = self.slots.get_mut(call).context("unknown callback")?;
+        ensure!(
+            !slot.reading && slot.remaining > 0,
+            "callback outside grant"
+        );
+        slot.remaining -= 1;
+        slot.reading = true;
+        if slot.cancel_deadline.is_none() {
+            // A dropped receiver has revoked the grant even if cancel is queued.
+            let _ = slot.replies.try_send(Response::Read(request));
         }
         Ok(())
     }

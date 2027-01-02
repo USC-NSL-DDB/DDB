@@ -792,6 +792,73 @@ class ScopeSymbolValue(gdb.Function):
         return symbols[int(ordinal)][1].value(gdb.selected_frame())
 
 
+class ReadFieldsMICommand(gdb.MICommand):
+    """Read integer leaves without evaluating text or calling inferior code."""
+
+    def __init__(self):
+        super().__init__("-ddb-read-fields")
+
+    @staticmethod
+    def members(struct, name, depth=0):
+        # Generated messages often store their fields in an anonymous union.
+        if depth > 4:
+            raise gdb.GdbError("Too many anonymous members")
+        for field in struct.fields():
+            if not hasattr(field, "bitpos"):
+                continue
+            if field.name == name:
+                yield (field,)
+            elif not field.name and field.type.strip_typedefs().code in (
+                gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_STRUCT
+            ):
+                for path in ReadFieldsMICommand.members(field.type.strip_typedefs(), name, depth + 1):
+                    yield (field,) + path
+
+    @staticmethod
+    def read(frame, path):
+        parts = path.split(".")
+        if len(parts) > 6 or not all(re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}", p) for p in parts):
+            raise gdb.GdbError("Invalid field path")
+        block = frame.block()
+        while block is not None and not (block.is_static or block.is_global):
+            matches = [s for s in block if s.name == parts[0] and (s.is_argument or s.is_variable)]
+            if matches:
+                break
+            if block.function:
+                raise gdb.GdbError("Missing frame variable")
+            block = block.superblock
+        else:
+            raise gdb.GdbError("Missing frame variable")
+        if len(matches) != 1:
+            raise gdb.GdbError("Ambiguous frame variable")
+        value = frame.read_var(matches[0])
+        for member in parts[1:]:
+            if value.type.strip_typedefs().code == gdb.TYPE_CODE_PTR:
+                value = value.dereference()
+            elif value.type.strip_typedefs().code in (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
+                value = value.referenced_value()
+            struct = value.type.strip_typedefs()
+            if struct.code != gdb.TYPE_CODE_STRUCT:
+                raise gdb.GdbError("Expected a structure")
+            fields = list(ReadFieldsMICommand.members(struct, member))
+            if len(fields) != 1:
+                raise gdb.GdbError("Missing or ambiguous member")
+            for field in fields[0]:
+                value = value[field]
+        if value.type.strip_typedefs().code != gdb.TYPE_CODE_INT or value.type.sizeof > 8:
+            raise gdb.GdbError("Expected an integer of at most 64 bits")
+        return str(int(value))
+
+    def invoke(self, arguments):
+        frame = gdb.selected_frame()
+        if frame.level() != 0 or not 2 <= len(arguments) <= 9 or frame.name() != arguments[0]:
+            raise gdb.GdbError("Expected named top frame and 1 to 8 paths")
+        result = {"function": frame.name()}
+        for index, path in enumerate(arguments[1:]):
+            result[f"v{index}"] = self.read(frame, path)
+        return result
+
+
 class ListScopeVariablesMICommand(gdb.MICommand):
     def __init__(self):
         super().__init__("-ddb-list-scope-variables")
@@ -1385,6 +1452,7 @@ ListSignalsMICommand()
 InterruptIfRunningMICommand()
 
 ScopeSymbolValue()
+ReadFieldsMICommand()
 ListScopeVariablesMICommand()
 ScopeVarCreateMICommand()
 VariableCreateMICommand()

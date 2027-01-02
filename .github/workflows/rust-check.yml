@@ -241,6 +241,9 @@ jobs:
       - name: Verify GDB remote interrupt and detach
         run: python3 ddb/core/tests/gdb_remote_interrupt.py
 
+      - name: Verify GDB frame field reads
+        run: python3 ddb/core/tests/gdb_frame_fields.py
+
       - name: Run LLDB bridge unit tests
         run: python3 ddb/core/tests/lldb_breakpoint_options.py
 

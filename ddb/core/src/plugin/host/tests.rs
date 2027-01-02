@@ -77,6 +77,7 @@ fn package(path: &std::path::Path, peer: &str) -> Package {
         id: "example.probe".into(),
         protocol: 1,
         execution_tags: Default::default(),
+        field_sets: Default::default(),
         read_inspections: Default::default(),
         path: path.into(),
         roles: default_roles(),
@@ -101,6 +102,15 @@ struct Reads(AtomicUsize);
 impl InvocationServices for Reads {
     fn stop_binding(&self) -> Option<Value> {
         Some(json!({"server":"ddb","session":"worker","thread":"thread","stop":"s@1"}))
+    }
+    async fn read_fields(
+        &self,
+        fields: &ddb_api_extension::FrameFields,
+    ) -> Result<Value, ProviderError> {
+        assert_eq!(fields.function(), "Queue::accept");
+        assert_eq!(fields.paths()["number"], ["message", "number"]);
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"values":{"number":"-42"}}))
     }
     async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError> {
         assert_eq!(limit, 2);
@@ -498,4 +508,56 @@ async fn expanded_invocation_fails_locally_without_retiring_the_worker() {
     ));
     api.invoke(request("ping"), 65536).await.unwrap();
     assert_eq!(api.collect_states().states.len(), 2);
+}
+
+#[tokio::test]
+async fn field_reads_require_a_named_set_and_an_action_grant() {
+    let shutdown = ShutdownCtrl::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer");
+    for (declared, set, allowed) in [
+        ("read_fields", "input", true),
+        ("list_frames", "input", false),
+        ("read_fields", "missing", false),
+    ] {
+        let peer = live_peer();
+        let (register, _) = peer.split_once("waiting = None").unwrap();
+        let peer = register.replace(
+            "services=[\"list_frames\"]",
+            &format!("services=[\"{declared}\"]"),
+        ) + r#"
+msg = json.loads(input())
+call = msg["call"]
+send(type="read_fields", epoch=epoch, call=call, set=msg["payload"]["mode"])
+reply = json.loads(input())
+assert reply["type"] == "fields" and reply["value"]["values"]["number"] == "-42"
+send(type="result", epoch=epoch, call=call, value={"ok":True})
+for _ in sys.stdin:
+    pass
+"#;
+        let mut pkg = package(&path, &peer);
+        pkg.protocol = 2;
+        pkg.settings.insert("group".into(), "workers".into());
+        pkg.services.insert(Service::ReadFields);
+        assert!(load(&[pkg.clone()], &shutdown).await.is_err());
+        pkg.field_sets.insert(
+            "input".into(),
+            FieldSet {
+                function: "Queue::accept".into(),
+                fields: BTreeMap::from([(
+                    "number".into(),
+                    vec!["message".into(), "number".into()],
+                )]),
+            },
+        );
+        let api = ExtensionRegistry::new(load(&[pkg], &shutdown).await.unwrap(), 65536).unwrap();
+        let reads = Reads::default();
+        assert_eq!(
+            api.invoke_with_services(request(set), 65536, &reads)
+                .await
+                .is_ok(),
+            allowed
+        );
+        assert_eq!(reads.0.load(Ordering::SeqCst), usize::from(allowed));
+    }
 }
