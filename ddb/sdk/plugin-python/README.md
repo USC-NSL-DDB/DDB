@@ -40,6 +40,12 @@ checks the configured top-frame function and reads the named integer
 fields together. The result includes the stop binding and a `values`
 dictionary of decimal strings. See the [operator configuration](../../docs/api/installed-plugins.md#read-fields-from-a-stopped-function).
 
+## Publish tasks or goroutines
+
+Use [ddb_runtime](ddb_runtime.py) with protocol 2 to publish tasks, stacks,
+locals and relationships. The [runtime guide](../../docs/api/runtime.md)
+shows how a read-only client follows a task across a capture.
+
 ## Combine providers
 
 - Pass any number of registered providers to the same `serve` call within
@@ -71,7 +77,7 @@ commands from the directory containing the SDK wheel and `plugin/`.
 
 ```sh
 python3 -m pip install --no-index --no-deps --no-compile --target plugin \
-  ./ddb_plugin_sdk-0.3.0-py3-none-any.whl
+  ./ddb_plugin_sdk-0.4.0-py3-none-any.whl
 python3 -m zipapp plugin -p '/usr/bin/python3 -I' -o demo.pyz
 sha256sum demo.pyz
 ```
@@ -86,4 +92,4 @@ the process runs as the DDB user.
 
 From this SDK directory, run `python3 -B -m unittest -v` and
 `python3 -m pip wheel --no-deps . --wheel-dir dist`. The wheel contains
-only the SDK module and distribution metadata.
+only the SDK modules and distribution metadata.
