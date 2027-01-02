@@ -59,6 +59,14 @@ fn default_protocol() -> u32 {
 #[serde(rename_all = "snake_case")]
 enum Service {
     ListFrames,
+    ReadFields,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FieldSet {
+    function: String,
+    fields: BTreeMap<String, Vec<String>>,
 }
 
 /// The operator pins both executable bytes and the maximum callback set.
@@ -82,6 +90,8 @@ pub(crate) struct Package {
     settings: BTreeMap<String, String>,
     #[serde(default)]
     services: BTreeSet<Service>,
+    #[serde(default)]
+    field_sets: BTreeMap<String, FieldSet>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +146,29 @@ pub(crate) async fn load(
     let mut names = BTreeSet::new();
     let mut providers: Vec<Arc<dyn ExtensionProvider>> = Vec::new();
     for package in packages {
+        let field_sets = package
+            .field_sets
+            .iter()
+            .map(|(name, set)| {
+                ensure!(
+                    !name.is_empty() && name.len() <= 64,
+                    "invalid field set name"
+                );
+                Ok((
+                    name.clone(),
+                    ddb_api_extension::FrameFields::new(set.function.clone(), set.fields.clone())?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(
+            field_sets.len() <= 16
+                && if package.services.contains(&Service::ReadFields) {
+                    package.protocol == 2 && !field_sets.is_empty()
+                } else {
+                    field_sets.is_empty()
+                },
+            "read_fields requires protocol 2 and explicit field sets"
+        );
         ensure!(package.path.is_absolute(), "plugin path must be absolute");
         ensure!(names.insert(&package.id), "duplicate plugin package");
         ensure!(
@@ -165,7 +198,8 @@ pub(crate) async fn load(
             continue;
         }
         let (peer, registration) = wire::Peer::open(package, shutdown.subscribe()).await?;
-        let (connection, mut router) = Connection::channel(&peer, package.protocol == 2);
+        let (connection, mut router) =
+            Connection::channel(&peer, package.protocol == 2, field_sets);
         ensure!(
             !registration.providers.is_empty()
                 && providers.len() + registration.providers.len() <= MAX_EXTENSIONS,
@@ -203,7 +237,7 @@ pub(crate) async fn load(
 }
 
 struct Action {
-    frames: bool,
+    services: BTreeSet<Service>,
     request: jsonschema::Validator,
     response: jsonschema::Validator,
     response_uri: String,
@@ -300,12 +334,10 @@ impl InstalledProvider {
             let prefix = format!("urn:ddb:{}:{}", descriptor.extension_id, action.id);
             let request = schema(format!("{prefix}:request"), &action.request)?;
             let response = schema(format!("{prefix}:response"), &action.response)?;
-            let frames = action.services.contains(&Service::ListFrames);
+            let inspection = !action.services.is_empty();
             ensure!(
-                !action.read_only
-                    || (package.protocol == 2
-                        && action.services == BTreeSet::from([Service::ListFrames])),
-                "read-only actions require exactly the list_frames service"
+                !action.read_only || (package.protocol == 2 && inspection),
+                "read-only actions require a protocol 2 inspection service"
             );
             let read = action.read_only
                 && package
@@ -315,7 +347,7 @@ impl InstalledProvider {
             descriptor.actions.push(ExtensionActionDescriptor {
                 id: action.id.clone(),
                 title: action.title,
-                description: frames
+                description: inspection
                     .then(|| "Requires an exact stopped-thread target and stop key.".into()),
                 required_scope: if read {
                     PermissionScope::Read
@@ -327,7 +359,7 @@ impl InstalledProvider {
                 idempotent: false,
             });
             let contract = Action {
-                frames,
+                services: action.services,
                 request: validator(&action.request)?,
                 response: validator(&action.response)?,
                 response_uri: response.uri.clone(),
@@ -414,7 +446,9 @@ impl ExtensionProvider for InstalledProvider {
     }
 
     fn requires_stopped_thread(&self, action_id: &str) -> bool {
-        self.actions.get(action_id).is_some_and(|a| a.frames)
+        self.actions
+            .get(action_id)
+            .is_some_and(|a| !a.services.is_empty())
     }
 
     async fn invoke(
@@ -451,7 +485,7 @@ impl ExtensionProvider for InstalledProvider {
                 &self.descriptor.extension_id,
                 &invocation.action_id,
                 input,
-                action.frames,
+                &action.services,
                 services,
             )
             .await?;

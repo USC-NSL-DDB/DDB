@@ -464,7 +464,7 @@ pub(crate) fn decode_variable_children(
     Ok(DecodedVariableChildren { children, has_more })
 }
 
-fn single_done_payload<'a>(
+pub(super) fn single_done_payload<'a>(
     outcome: &'a CommandOutcome,
     subject: &'static str,
 ) -> Result<&'a Dict, ApplicationError> {

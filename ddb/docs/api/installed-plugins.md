@@ -95,6 +95,43 @@ After admission, inspect terminal operation status for cancellation, timeout
 or provider failure. `CancelOperation` revokes pending inspection. A native
 read already dispatched can finish. DDB discards late results.
 
+## Read fields from a stopped function
+
+Use `read_fields` to inspect a few integer values without granting a plugin
+access to an expression evaluator. The operator chooses the function and
+literal paths. For example, add these entries to a protocol 2 package.
+
+```yaml
+services: [read_fields]
+field_sets:
+  request:
+    function: Queue::accept
+    fields:
+      order_id: [message, order_id]
+      count: [count]
+```
+
+Declare `services=("read_fields",)` on the action. Its handler can call
+`invocation.read_fields("request")`. The result contains the bound server,
+session, thread, stop, function and a `values` object. Integer values are
+decimal strings to preserve 64-bit precision. The operator grants access
+to **all** configured sets to each action that declares this service.
+Only approve read access if every such field can be disclosed to readers.
+
+The host accepts up to 16 named sets with 1–8 fields each. Each path
+has 1–6 identifiers of at most 64 ASCII characters. The first names a
+local variable or argument in the top frame. Subsequent names select
+structure members, following pointers or references as needed. Function
+names accept ASCII letters, digits, underscores, colons and dots up to
+256 characters. Matching debug information is required. A different
+function, missing field, unavailable value, unsupported type or stale stop
+fails the whole inspection. Only GDB currently implements these reads.
+
+A protocol 2 plugin sends `read_fields` with `epoch`, `call` and `set`.
+The response is `fields` with `value`, or `fields_error`. Field and stack
+requests share the same callback and byte limits. No field paths or
+debugger commands are accepted over this callback.
+
 ## Authorize one inspection for read-only callers
 
 For protocol 2, a plugin author may declare a side-effect-free action with
@@ -109,8 +146,8 @@ read_inspections:
   org.example.demo.worker: [stack]
 ```
 
-DDB rejects mismatched approval entries and read-only contracts with any
-other service set. Without operator approval the action requires control.
+DDB rejects mismatched approvals and requires at least one inspection service
+for a read-only action. Without operator approval the action requires control.
 The declaration cannot prevent trusted code from accessing external systems.
 Reserve approval for actions whose external behavior you have verified.
 Ordinary control actions and `CancelOperation` still require control authority.

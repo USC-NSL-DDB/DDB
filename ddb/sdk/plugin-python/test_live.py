@@ -149,6 +149,24 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 grant.list_frames(1)
 
+    def test_field_callback_uses_a_named_set_and_the_same_stop(self):
+        def read(invocation, _):
+            with self.assertRaises(PermissionError):
+                invocation.list_frames(1)
+            with self.assertRaises(ValueError):
+                invocation.read_fields("")
+            return invocation.read_fields("input")
+
+        hello = dict(LIVE, services=["read_fields"])
+        with host(provider(read, ("read_fields",)), hello=hello) as pipe:
+            pipe.receive()
+            pipe.send(CALL_A)
+            self.assertEqual(pipe.receive(), dict(type="read_fields", epoch="e",
+                                                  call=CALL_A["call"], set="input"))
+            data = dict(STOP, function="accept", values={"number": "-42"})
+            pipe.send(dict(PAGE, type="fields", value=data))
+            self.assertEqual(pipe.receive()["value"], data)
+
     def test_cancel_unblocks_only_the_affected_call(self):
         def read(invocation, _):
             try:

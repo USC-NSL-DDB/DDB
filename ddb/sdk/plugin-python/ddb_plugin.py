@@ -138,6 +138,7 @@ class Invocation:
         self._live = callbacks is not None
         self._remaining = callbacks if callbacks is not None else 1
         self._lock = Lock()
+        self._expected = "frames"
         self._pending: Future[Document] | None = None
         self._owner: Thread | None = None
 
@@ -168,30 +169,42 @@ class Invocation:
 
     def list_frames(self, limit: int) -> Document:
         """Read a bounded page from this invocation's stop."""
+        if type(limit) is not int or not 1 <= limit <= MAX_FRAMES:
+            raise ValueError("invalid frame limit")
+        return self._read("list_frames", "frames", limit=limit)
+
+    def read_fields(self, name: str) -> Document:
+        """Read a configured set of integer fields from the stopped top frame."""
+        if not self._live:
+            raise PermissionError("read_fields requires protocol 2")
+        if not isinstance(name, str) or not 1 <= len(name.encode()) <= 64:
+            raise ValueError("invalid field set")
+        return self._read("read_fields", "fields", set=name)
+
+    def _read(self, service: str, expected: str, **params: Any) -> Document:
         with self._lock:
             if (self._owner is not current_thread() or self.cancelled.is_set()
-                    or not self._remaining or "list_frames" not in self._services):
-                raise PermissionError("frame callback unavailable")
-            if type(limit) is not int or not 1 <= limit <= MAX_FRAMES:
-                raise ValueError("invalid frame limit")
+                    or not self._remaining or service not in self._services):
+                raise PermissionError("inspection unavailable")
+            self._expected = expected
             self._remaining -= 1
             pending = self._pending = Future() if self._live else None
-            self._wire.send(type="list_frames", epoch=self._epoch, call=self._call, limit=limit)
+            self._wire.send(type=service, epoch=self._epoch, call=self._call, **params)
         # Only the v1 handler reads the pipe. The live dispatcher routes
         # replies to their waiting handler and continues processing cancels.
         reply = pending.result() if pending is not None else self._validate_reply(self._wire.read())
-        if reply["type"] == "frames_error":
+        if reply["type"] == expected + "_error":
             self._remaining = 0
-            raise RuntimeError("stack unavailable for this stop")
+            raise RuntimeError("inspection unavailable for this stop")
         return reply["value"]
 
     def _validate_reply(self, reply: Document | None) -> Document:
-        if reply == {"type": "frames_error", "epoch": self._epoch, "call": self._call}:
+        if reply == {"type": self._expected + "_error", "epoch": self._epoch, "call": self._call}:
             return reply
         if (
             reply is None
             or set(reply) != {"type", "epoch", "call", "value"}
-            or reply["type"] != "frames"
+            or reply["type"] != self._expected
             or reply["epoch"] != self._epoch
             or reply["call"] != self._call
             or not isinstance(reply["value"], dict)
@@ -229,7 +242,7 @@ class Runtime:
 
 
 def _binding(value: Any, action: Action) -> StopBinding | None:
-    if value is None and "list_frames" not in action.services:
+    if value is None and not action.services:
         return None
     if (not isinstance(value, dict) or set(value) != {"server", "session", "thread", "stop"}
             or not all(isinstance(v, str) and v for v in value.values())):
@@ -351,7 +364,7 @@ def _serve_live(
                 if current is not None:
                     current._cancel()
                 continue
-            if kind in ("frames", "frames_error") and current is not None:
+            if kind in ("frames", "frames_error", "fields", "fields_error") and current is not None:
                 current._deliver(msg)
                 continue
             _invocation(msg, epoch, True)
