@@ -1186,14 +1186,34 @@ class InterruptIfRunningMICommand(gdb.MICommand):
             inferior = gdb.selected_inferior()
             if not inferior:
                 raise gdb.GdbError("No inferior found")
-            if any(thread.is_running() for thread in inferior.threads()):
-                result = gdb.execute_mi("-exec-interrupt", *arguments)
-                return {"message": "Interrupt requested", "result": result}
-            else:
+            if not any(thread.is_running() for thread in inferior.threads()):
                 return {"message": "Process not running, no interrupt sent"}
+            if self._request_remote_stop(inferior):
+                return {"message": "Interrupt requested"}
+            result = gdb.execute_mi("-exec-interrupt", *arguments)
+            return {"message": "Interrupt requested", "result": result}
         except gdb.error as exc:
             # A returned dict would encode the error as a successful MI reply.
             raise gdb.GdbError(str(exc)) from exc
+
+    @staticmethod
+    def _request_remote_stop(inferior) -> bool:
+        # GdbPipe enables target non-stop while GDB remains all-stop.
+        # vCtrlC can acknowledge a failed kill(-pid, SIGINT), notably for
+        # PID 1. Ask the stub to stop only this inferior's threads.
+        connection = getattr(inferior, "connection", None)
+        if not hasattr(connection, "send_packet") or connection.type != "remote":
+            return False
+        actions = connection.send_packet("vCont?") or b""
+        if b"t" not in actions.split(b";"):
+            return False
+        if inferior.pid <= 0:
+            raise gdb.GdbError("Missing remote process ID")
+        reply = connection.send_packet(f"vCont;t:p{inferior.pid:x}.-1")
+        if reply != b"OK":
+            raise gdb.GdbError("Remote process stop rejected")
+        # DDB still waits for the asynchronous stop notification.
+        return True
 
 
 def find_environ_ptr():
