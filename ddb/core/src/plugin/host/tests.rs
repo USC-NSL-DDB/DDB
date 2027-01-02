@@ -481,3 +481,21 @@ async fn read_authority_needs_an_explicit_list_frames_contract_and_operator_appr
     pkg.sha256 = format!("{:x}", Sha256::digest(&invalid));
     assert!(load(&[pkg], &shutdown).await.is_err());
 }
+
+#[tokio::test]
+async fn expanded_invocation_fails_locally_without_retiring_the_worker() {
+    let shutdown = ShutdownCtrl::new();
+    let api = live_registry(&shutdown).await;
+    // Short exponent notation expands when a parsed number is written to JSON.
+    let mut expanded = request("ping");
+    let values = vec!["1e10"; 6000].join(",");
+    expanded.payload.payload = Some(Payload::PayloadJson(format!(
+        r#"{{"stop":"s@1","mode":"ping","values":[{values}]}}"#
+    )));
+    assert!(matches!(
+        api.invoke(expanded, 65536).await,
+        Err(InvocationError::Provider(ProviderErrorKind::InvalidRequest))
+    ));
+    api.invoke(request("ping"), 65536).await.unwrap();
+    assert_eq!(api.collect_states().states.len(), 2);
+}
