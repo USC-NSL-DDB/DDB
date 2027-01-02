@@ -911,29 +911,33 @@ impl DdbApplicationService {
         registry
             .validate_invocation(&invocation)
             .map_err(extension_invocation_error)?;
-        self.validate_preconditions(request.preconditions.as_ref(), None)?;
+        let inspect =
+            registry.requires_stopped_thread(&invocation.extension_id, &invocation.action_id);
+        if !inspect {
+            self.validate_preconditions(request.preconditions.as_ref(), None)?;
+        }
         let resolved = scope
             .wait(
                 self.target_resolver()
                     .resolve(request.target.as_ref(), TargetPurpose::Command),
             )
             .await??;
-        let inspection =
-            if registry.requires_stopped_thread(&invocation.extension_id, &invocation.action_id) {
-                Some(
-                    scope
-                        .wait(Inspection::pin(
-                            self,
-                            principal,
-                            &invocation,
-                            &resolved,
-                            scope.bounded_deadline(EXTENSION_TIMEOUT)?,
-                        ))
-                        .await??,
-                )
-            } else {
-                None
-            };
+        let inspection = if inspect {
+            Some(
+                scope
+                    .wait(Inspection::pin(
+                        self,
+                        principal,
+                        &invocation,
+                        &resolved,
+                        request.preconditions.as_ref(),
+                        scope.bounded_deadline(EXTENSION_TIMEOUT)?,
+                    ))
+                    .await??,
+            )
+        } else {
+            None
+        };
         invocation.target = resolved.public.clone();
         let resolved_group_ids = public_target_group_ids(&resolved.public, &self.ids)?;
         scope.ensure_active()?;
@@ -1998,7 +2002,7 @@ impl DdbApplicationService {
         })
     }
 
-    fn validate_preconditions(
+    pub(super) fn validate_preconditions(
         &self,
         preconditions: Option<&Preconditions>,
         resource: Option<(&str, u64)>,

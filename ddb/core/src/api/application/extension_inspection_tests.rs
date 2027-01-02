@@ -53,6 +53,13 @@ mod extension_inspection {
                 );
             }
             let snapshot = services.list_frames(1).await?;
+            assert_eq!(
+                services.stop_binding(),
+                Some(json!({
+                    "server": snapshot["server"], "session": snapshot["session"],
+                    "thread": snapshot["thread"], "stop": snapshot["stop"],
+                }))
+            );
             *self.snapshot.lock().unwrap() = Some(snapshot);
             self.read.notify_one();
             self.finish.notified().await;
@@ -130,12 +137,112 @@ mod extension_inspection {
             operation.operation_id
         }
 
+        async fn typed() -> Self {
+            let mut f = Self::new().await;
+            let target = f.request.target.clone().unwrap();
+            let state = guarded_request(&f.service, target, "test")
+                .await
+                .execution_guard
+                .unwrap();
+            f.request.preconditions = Some(v2::Preconditions {
+                server_instance_id: Some(state.server_instance_id),
+                resource_version: Some(v2::ResourceVersion {
+                    resource_id: state.execution_state_id,
+                    revision: state.revision,
+                }),
+                state_revision: None,
+            });
+            f.request.payload = Some(move_worker_payload("alpha", "test"));
+            f
+        }
+
+        async fn rejects(&self, request: InvokeExtensionActionRequest, expected: DdbErrorCode) {
+            let error = self
+                .service
+                .invoke_extension_action(&self.owner, request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), expected);
+            assert!(self.service.operations.list_with_context().is_empty());
+            assert!(self.port.calls.lock().unwrap().is_empty());
+        }
+
         async fn resume(&self) {
             self.model
                 .update_thread_statuses(42, &[11], ThreadStatus::RUNNING)
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn typed_inspection_enforces_all_preconditions_before_dispatch() {
+        let f = Fixture::typed().await;
+        let valid = f.request.preconditions.clone().unwrap();
+        let mut absent = f.request.clone();
+        absent.preconditions.as_mut().unwrap().server_instance_id = None;
+        f.rejects(absent, DdbErrorCode::InvalidArgument).await;
+
+        let mut server = valid.clone();
+        server.server_instance_id = Some("other".into());
+        let mut state = valid.clone();
+        state.state_revision = Some(u64::MAX);
+        let mut revision = valid;
+        revision.resource_version.as_mut().unwrap().revision += 1;
+        for guard in [server, state, revision] {
+            let mut request = f.request.clone();
+            request.preconditions = Some(guard);
+            f.rejects(request, DdbErrorCode::FailedPrecondition).await;
+        }
+        let peer = f.model.global_thread_ids_for_session(43)[0].value();
+        policy_stop_in_session(&f.model, 43, peer, None).await;
+        let mut redirected = f.request.clone();
+        redirected.target = Some(service_thread_target(&f.service, peer));
+        f.rejects(redirected, DdbErrorCode::FailedPrecondition)
+            .await;
+        f.resume().await;
+        f.rejects(f.request.clone(), DdbErrorCode::FailedPrecondition)
+            .await;
+        policy_stop(&f.model, f.thread, None).await;
+        f.rejects(f.request.clone(), DdbErrorCode::FailedPrecondition)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn resource_version_stays_inapplicable_to_ordinary_actions() {
+        let f = Fixture::typed().await;
+        let service = service_with_plugin(f.model, Arc::new(SampleExtensionPlugin));
+        let mut request = f.request;
+        request.target = Some(service_thread_target(&service, f.thread));
+        request.preconditions.as_mut().unwrap().server_instance_id =
+            Some(service.server_instance_id().into());
+        let error = service
+            .invoke_extension_action(&f.owner, request)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), DdbErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn payload_cannot_shadow_the_host_binding() {
+        let f = Fixture::typed().await;
+        let duplicate = format!(r#"{{"stop":"other","\u0073top":"{}"}}"#, f.stop);
+        for payload in [
+            json!({"stop":f.stop}).to_string(),
+            r#"{"stop":"other"}"#.into(),
+            r#"{"stop":null}"#.into(),
+            r#"{"limit":1,"limit":2}"#.into(),
+            duplicate.clone(),
+            "[]".into(),
+        ] {
+            let mut request = f.request.clone();
+            request.payload.as_mut().unwrap().payload = Some(Payload::PayloadJson(payload));
+            f.rejects(request, DdbErrorCode::InvalidArgument).await;
+        }
+        let mut legacy = f.request.clone();
+        legacy.preconditions = None;
+        legacy.payload.as_mut().unwrap().payload = Some(Payload::PayloadJson(duplicate));
+        f.rejects(legacy, DdbErrorCode::InvalidArgument).await;
     }
 
     #[tokio::test]
@@ -175,8 +282,12 @@ mod extension_inspection {
 
     #[tokio::test]
     async fn bounded_snapshot_and_late_result_after_resume() {
-        for resume in [false, true] {
-            let f = Fixture::new().await;
+        for (typed, resume) in [(false, false), (true, false), (true, true)] {
+            let f = if typed {
+                Fixture::typed().await
+            } else {
+                Fixture::new().await
+            };
             let id = f.start().await;
             tokio::time::timeout(Duration::from_secs(2), f.probe.read.notified())
                 .await
