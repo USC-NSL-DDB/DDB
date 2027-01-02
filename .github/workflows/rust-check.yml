@@ -257,15 +257,15 @@ jobs:
           cargo build -p ddb
           DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/gdb_pipe_loss.py
 
-      - name: Verify an installed runtime provider
-        working-directory: ddb
-        run: DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/runtime_provider.py
-
       - name: Verify literal debugger source directories
         working-directory: ddb
         run: |
           cargo test --locked -p ddb --bin ddb real_gdb_source_directory_is_literal_and_exact -- --ignored
           cargo test --locked -p ddb --bin ddb real_gdb_filtered_frames_preserve_canonical_source -- --ignored
+
+      - name: Verify an installed runtime provider
+        working-directory: ddb
+        run: DDB="$PWD/target/debug/ddb" PYTHONPATH=sdk/python/src python3 core/tests/runtime_provider.py
 
       - name: Verify optimized thread state transitions
         working-directory: ddb
