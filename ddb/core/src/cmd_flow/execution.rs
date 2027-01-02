@@ -23,6 +23,52 @@ use super::{
     CommandOutcome, FinishedCmd, ParsedSessionResponse, Presentation,
 };
 
+// MI completion confirms delivery only. Keep admission failures and check
+// each accepted target independently, with one concurrent stop deadline.
+async fn confirm_interrupts(
+    model: &RuntimeModel,
+    result: Result<FinishedCmd>,
+) -> Result<FinishedCmd> {
+    let (completion, mut failures) = match result {
+        Ok(reply) => (reply, Vec::new()),
+        Err(error) => {
+            let fanout = error.downcast::<CommandFanoutError>()?;
+            (
+                fanout.report().completion().clone(),
+                fanout.report().failures().to_vec(),
+            )
+        }
+    };
+    let mut confirmed = Vec::new();
+    let checks = completion.get_responses().iter().map(|reply| async move {
+        let sid = reply.get_sid();
+        if reply.get_message() == "error" {
+            return Err(SessionCommandFailure::new(
+                sid,
+                SessionCommandFailureKind::DebuggerRejected,
+            ));
+        }
+        super::transaction::wait_for_stop(model, sid)
+            .await
+            .map_err(|e| {
+                let kind = if e.is::<tokio::time::error::Elapsed>() {
+                    SessionCommandFailureKind::ResponseTimeout
+                } else {
+                    SessionCommandFailureKind::ExecutionFailed
+                };
+                SessionCommandFailure::new(sid, kind)
+            })?;
+        Ok(reply.clone())
+    });
+    for checked in join_all(checks).await {
+        match checked {
+            Ok(reply) => confirmed.push(reply),
+            Err(error) => failures.push(error),
+        }
+    }
+    CommandFanoutReport::new(completion.get_external_token(), confirmed, failures).into_result()
+}
+
 pub(crate) struct ExecutionService {
     model: Arc<RuntimeModel>,
     config: Arc<Config>,
@@ -94,7 +140,8 @@ impl ExecutionService {
 
     pub(crate) async fn interrupt(&self, command: ParsedInputCmd) -> Result<CommandOutcome> {
         let command = command.with_prefix("-exec-interrupt-if-running");
-        let response = self.executor.execute_parsed(command).await?;
+        let response =
+            confirm_interrupts(&self.model, self.executor.execute_parsed(command).await).await?;
         Ok(CommandOutcome::response(response, Presentation::Plain))
     }
 
@@ -348,6 +395,53 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupt_acknowledgement_requires_a_stop_for_each_session() {
+        use crate::state::ThreadStatus;
+        let model = RuntimeModel::new();
+        for sid in [1, 2] {
+            model.register_session(sid, "worker", None).await;
+            model.complete_session_activation(sid, None).await;
+            model.register_thread_group(sid, "i1").await.unwrap();
+            model.register_thread(sid, 1, "i1").await.unwrap();
+            model
+                .mark_all_threads(sid, ThreadStatus::RUNNING)
+                .await
+                .unwrap();
+        }
+        let reply = FinishedCmd::new(
+            Some(7),
+            1,
+            vec![
+                ParsedSessionResponse::new(1, "done".into(), None),
+                ParsedSessionResponse::new(2, "done".into(), None),
+                ParsedSessionResponse::new(3, "error".into(), None),
+            ],
+        );
+        let mut pending = Box::pin(confirm_interrupts(&model, Ok(reply)));
+        assert!(futures::poll!(&mut pending).is_pending());
+        model
+            .mark_all_threads(2, ThreadStatus::STOPPED)
+            .await
+            .unwrap();
+        let failure = pending
+            .await
+            .unwrap_err()
+            .downcast::<CommandFanoutError>()
+            .unwrap();
+        let report = failure.report();
+        assert_eq!(report.completion().get_external_token(), Some(7));
+        assert_eq!(report.completion().get_responses().len(), 1);
+        assert_eq!(report.completion().get_sid(), 2);
+        assert_eq!(
+            report.failures(),
+            &[
+                SessionCommandFailure::new(1, SessionCommandFailureKind::ResponseTimeout),
+                SessionCommandFailure::new(3, SessionCommandFailureKind::DebuggerRejected),
+            ]
+        );
+    }
 
     #[test]
     fn signal_arguments_accept_typed_and_cli_tokens() {
