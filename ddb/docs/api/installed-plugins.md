@@ -191,7 +191,13 @@ including for a state-only package. If configured, the `events` and
   budget. Individual reads retain the 48 KiB limit. A failed read invalidates
   the action result. Finish with `error`.
 - Different calls may finish in any order. A fifth concurrent call returns
-  unavailable. When an invocation expires or is dropped DDB revokes access,
+  unavailable. DDB checks the encoded envelope before dispatch. A request
+  that expands beyond 65,536 bytes during JSON normalization fails locally.
+- Every v2 action is cancellable, including actions with no debugger services.
+  The owner with control authority or an administrator may call
+  `CancelOperation`. A shorter client deadline also bounds the operation.
+  Cancellation discards the result. It cannot undo external effects.
+  When an invocation expires or is dropped DDB revokes access,
   sends `cancel` with the epoch and call ID and discards late results. End
   the handler with one terminal reply. Ignore a cancellation that crosses
   your reply. DDB holds the slot until the reply arrives and retires the

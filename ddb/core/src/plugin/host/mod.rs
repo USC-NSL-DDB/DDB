@@ -409,6 +409,10 @@ impl ExtensionProvider for InstalledProvider {
         Ok(vec![self.state.borrow().clone()])
     }
 
+    fn supports_cancellation(&self) -> bool {
+        self.connection.supports_cancellation()
+    }
+
     fn requires_stopped_thread(&self, action_id: &str) -> bool {
         self.actions.get(action_id).is_some_and(|a| a.frames)
     }

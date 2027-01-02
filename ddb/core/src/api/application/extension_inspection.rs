@@ -23,7 +23,6 @@ use crate::{
 const MAX_STACK_BYTES: usize = 48 * 1024;
 
 pub(super) struct Inspection {
-    pub(super) control: Arc<OperationControl>,
     service: Arc<DdbApplicationService>,
     guard: Arc<dyn DispatchGuard>,
     global_thread_id: u64,
@@ -98,7 +97,7 @@ impl Inspection {
         invocation: &ExtensionInvocation,
         resolved: &ResolvedTarget,
         preconditions: Option<&v2::Preconditions>,
-        deadline: tokio::time::Instant,
+        control: Arc<OperationControl>,
     ) -> Result<Self, ApplicationError> {
         if !principal.allows(v2::PermissionScope::Read) {
             return Err(ApplicationError::new(
@@ -168,11 +167,9 @@ impl Inspection {
         if legacy.is_some_and(|expected| expected != stop) {
             return Err(stale());
         }
-        let control = OperationControl::new(deadline);
         let inspection = Self {
             service: service.clone(),
-            guard: service.stop_read_guard(&view, ReadScope::Operation(control.clone())),
-            control,
+            guard: service.stop_read_guard(&view, ReadScope::Operation(control)),
             global_thread_id: id.value(),
             session: service
                 .ids

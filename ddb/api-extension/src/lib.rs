@@ -137,6 +137,12 @@ pub trait ExtensionProvider: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether dropping an in-flight action requests cancellation at the provider.
+    /// Acknowledged external effects cannot be undone by cancelling a call.
+    fn supports_cancellation(&self) -> bool {
+        false
+    }
+
     async fn invoke_with_services(
         &self,
         invocation: ExtensionInvocation,
@@ -207,6 +213,7 @@ struct RegisteredExtension {
     provider: Arc<dyn ExtensionProvider>,
     schemas: BTreeMap<String, ExtensionSchema>,
     stopped_actions: BTreeSet<String>,
+    supports_cancellation: bool,
 }
 
 /// Immutable descriptor/schema registry with bounded dynamic dispatch.
@@ -296,6 +303,7 @@ impl ExtensionRegistry {
             entries.insert(
                 extension_id,
                 RegisteredExtension {
+                    supports_cancellation: provider.supports_cancellation(),
                     descriptor,
                     provider,
                     schemas: registered_schemas,
@@ -407,6 +415,16 @@ impl ExtensionRegistry {
         self.entries
             .get(extension_id)
             .is_some_and(|entry| entry.stopped_actions.contains(action_id))
+    }
+
+    /// Pinned reads always have a revocable host grant. Other actions need
+    /// a provider that supports per-call cancellation.
+    pub fn cancellable(&self, extension_id: &str, action_id: &str) -> bool {
+        self.entries.get(extension_id).is_some_and(|entry| {
+            entry.stopped_actions.contains(action_id)
+                || (entry.supports_cancellation
+                    && entry.descriptor.actions.iter().any(|a| a.id == action_id))
+        })
     }
 
     pub async fn invoke(
