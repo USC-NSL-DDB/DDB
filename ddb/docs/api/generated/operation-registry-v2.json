@@ -1375,7 +1375,7 @@
       "key": "DebuggerControlService.InvokeExtensionAction",
       "operationId": "DebuggerControlService_InvokeExtensionAction",
       "path": "/api/v2/rpc/ddb.api.v2.DebuggerControlService/InvokeExtensionAction",
-      "permission": "control",
+      "permission": "read",
       "protobufMethod": "/ddb.api.v2.DebuggerControlService/InvokeExtensionAction",
       "requestType": ".ddb.api.v2.InvokeExtensionActionRequest",
       "responseType": ".ddb.api.v2.OperationAdmissionResponse",

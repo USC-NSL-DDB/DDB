@@ -959,41 +959,80 @@ fn v2_protojson_is_fail_closed_scope_checked_and_idempotent_end_to_end() {
     assert_eq!(conflict["code"], "DDB_ERROR_CODE_CONFLICT");
 }
 
-#[test]
-fn installed_package_can_call_back_during_a_public_action() {
+fn install_python_plugin(dir: &std::path::Path, entry: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
     use std::process::Command;
 
-    // Assemble an independent executable from just the public Python SDK.
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("probe");
-    let package = concat!(
-        "#!/usr/bin/python3 -I\n",
-        include_str!("../../sdk/plugin-python/ddb_plugin.py"),
-        r#"
-schema = {"type":"object"}
-def inspect(grant, payload):
-    return grant.list_frames(1)
-action = Action("stack","Stack",schema,schema,inspect,("list_frames",))
-serve("lab.probe","1",[
-    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action,)),
-    Provider("lab.probe.info","Info","Build metadata",schema,{"version":1}),
-])
-"#
-    );
-    std::fs::write(&source, package).unwrap();
-    let sha = format!("{:x}", Sha256::digest(package.as_bytes()));
+    let source = dir.join("plugin");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("__main__.py"), entry).unwrap();
+    std::fs::write(
+        source.join("ddb_plugin.py"),
+        include_bytes!("../../sdk/plugin-python/ddb_plugin.py"),
+    )
+    .unwrap();
+    let package = dir.join("plugin.pyz");
+    let built = Command::new("/usr/bin/python3")
+        .args(["-I", "-m", "zipapp"])
+        .arg(&source)
+        .args(["-p", "/usr/bin/python3 -I", "-o"])
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let sha = format!("{:x}", Sha256::digest(std::fs::read(&package).unwrap()));
     let installed = Command::new(env!("CARGO_BIN_EXE_ddb"))
         .args(["plugin", "install"])
-        .arg(&source)
+        .arg(&package)
         .args(["--sha256", &sha, "--dir"])
-        .arg(dir.path())
+        .arg(dir)
         .output()
         .unwrap();
     assert!(installed.status.success(), "{installed:?}");
     let path = String::from_utf8(installed.stdout).unwrap();
-    let config =
-        json!([{"id":"lab.probe","path":path.trim(),"sha256":sha,"services":["list_frames"]}]);
+    (path.trim().to_owned(), sha)
+}
+
+#[test]
+fn installed_package_can_call_back_during_a_public_action() {
+    exercise_inspection(false);
+}
+
+#[test]
+fn read_token_inspects_only_the_operator_approved_action_at_a_typed_stop() {
+    exercise_inspection(true);
+}
+
+fn exercise_inspection(live: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, sha) = install_python_plugin(
+        dir.path(),
+        &(String::from(if live {
+            "live = True\n"
+        } else {
+            "live = False\n"
+        }) + r#"
+from ddb_plugin import Action, Provider, serve
+schema = {"type":"object"}
+def inspect(grant, payload):
+    if live:
+        assert payload == {}
+        assert grant.list_frames(1)["stop"] == grant.binding.stop
+    return grant.list_frames(1)
+def action(name):
+    return Action(name,name,schema,schema,inspect,("list_frames",),read_only=live)
+serve("lab.probe","1",[
+    Provider("lab.probe.read","Read","Scoped frames",schema,{},(action('stack'), action('other'))),
+    Provider("lab.probe.info","Info","Build metadata",schema,{"version":1}),
+],protocol=2 if live else 1)
+"#),
+    );
+    let mut config =
+        json!([{"id":"lab.probe","path":path,"sha256":sha,"services":["list_frames"]}]);
+    if live {
+        config[0]["protocol"] = json!(2);
+        config[0]["read_inspections"] = json!({"lab.probe.read":["stack"]});
+    }
     let mut ddb =
         DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
     ddb.wait_for_sessions_len(1);
@@ -1033,7 +1072,7 @@ serve("lab.probe","1",[
         state["executionStateId"].as_str().unwrap(),
         proto_u64(&state["revision"]).unwrap()
     );
-    let request = json!({
+    let mut request = json!({
         "context":{"idempotencyKey":"stack-read"},
         "extensionId":provider["extensionId"],"actionId":action["id"],"target":target,
         "payload":{"extensionId":provider["extensionId"],"schemaVersion":provider["version"],
@@ -1041,15 +1080,35 @@ serve("lab.probe","1",[
         "payloadJson":json!({"stop":stop}).to_string()}
     });
     let method = rpc("DebuggerControlService", "InvokeExtensionAction");
-    let (status, _) = ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN);
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, admission) =
-        ddb.api_post_json_with_bearer(&method, &request, V2_TEST_CONTROL_TOKEN);
+    let token = if live {
+        request["preconditions"] = json!({
+            "serverInstanceId":execution["context"]["serverInstanceId"],
+            "resourceVersion":{"resourceId":state["executionStateId"],"revision":state["revision"]}
+        });
+        request["payload"]["payloadJson"] = json!("{}");
+        let mut other = request.clone();
+        other["actionId"] = json!("other");
+        other["payload"]["schemaUri"] = provider["actions"][1]["requestSchemaUri"].clone();
+        assert_eq!(
+            ddb.api_post_json_with_bearer(&method, &other, V2_TEST_READ_TOKEN)
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        V2_TEST_READ_TOKEN
+    } else {
+        assert_eq!(
+            ddb.api_post_json_with_bearer(&method, &request, V2_TEST_READ_TOKEN)
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        V2_TEST_CONTROL_TOKEN
+    };
+    let (status, admission) = ddb.api_post_json_with_bearer(&method, &request, token);
     assert!(status.is_success(), "{admission}");
     let op = wait_for_terminal_operation(
         &ddb,
         admission["operation"]["operationId"].as_str().unwrap(),
-        V2_TEST_CONTROL_TOKEN,
+        token,
     );
     assert_eq!(op["state"], "OPERATION_STATE_COMPLETED", "{op}");
     let payload = &op["result"]["extensionAction"]["payload"];
@@ -1059,4 +1118,182 @@ serve("lab.probe","1",[
     assert_eq!(page["session"], session);
     assert_eq!(page["stop"], stop);
     assert_eq!(page["frames"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn cancelling_an_ordinary_action_releases_its_worker_and_preserves_a_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, sha) = install_python_plugin(
+        dir.path(),
+        r#"
+from threading import Event, Lock
+from ddb_plugin import Action, Provider, serve
+resource, released = Lock(), Event()
+schema = {"type":"object"}
+
+def start(runtime):
+    global publish
+    publish = runtime.publish
+
+def work(invocation, _):
+    with resource:
+        publish("lab.cancel.worker", {"status":"waiting"})
+        if not invocation.cancelled.wait(timeout=4):
+            raise TimeoutError()
+    released.set()
+    return {"late": True}
+
+def check(invocation, _):
+    publish("lab.cancel.sibling", {"status":"waiting"})
+    return {"released": released.wait(timeout=4) and not resource.locked()}
+
+def provider(name, handler):
+    action = Action("run", "Run", schema, schema, handler)
+    return Provider("lab.cancel." + name, name, name, schema, {}, (action,))
+
+serve("lab.cancel", "1", [provider("worker", work), provider("sibling", check)],
+      protocol=2, on_start=start)
+"#,
+    );
+    let config = json!([{
+        "id":"lab.cancel", "path":path, "sha256":sha, "protocol":2, "services":[]
+    }]);
+    let mut ddb =
+        DdbProcess::spawn_with_v2_conf(&[mock_session()], &format!("  plugins: {config}"));
+    ddb.wait_for_sessions_len(1);
+    ddb.wait_for_stdout_count("*stopped", 1);
+    let start = |provider: &str| {
+        let (status, admission) = ddb.api_post_json_with_bearer(
+            &rpc("DebuggerControlService", "InvokeExtensionAction"),
+            &json!({
+                "context":{"idempotencyKey":provider}, "target":{"broadcast":{}},
+                "extensionId":provider, "actionId":"run",
+                "payload":{"extensionId":provider, "schemaVersion":"1",
+                    "schemaUri":format!("urn:ddb:{provider}:run:request"),
+                    "mediaType":"application/json", "payloadJson":"{}"}
+            }),
+            V2_TEST_CONTROL_TOKEN,
+        );
+        assert_eq!(status, StatusCode::OK, "{admission}");
+        assert_eq!(admission["operation"]["cancellable"], true);
+        wait_for_extension(&ddb, provider, "waiting");
+        admission["operation"]["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // Both handlers have started in the same package before cancellation.
+    let worker = start("lab.cancel.worker");
+    let sibling = start("lab.cancel.sibling");
+    let (status, response) = ddb.api_post_json_with_bearer(
+        &rpc("DebuggerControlService", "CancelOperation"),
+        &json!({
+            "context":{"idempotencyKey":"cancel-worker"},
+            "target":{"operation":{"operationId":worker}}
+        }),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["operation"]["state"], "OPERATION_STATE_CANCELLED");
+    let completed = wait_for_terminal_operation(&ddb, &sibling, V2_TEST_CONTROL_TOKEN);
+    assert_eq!(
+        completed["state"], "OPERATION_STATE_COMPLETED",
+        "{completed}"
+    );
+    let payload = &completed["result"]["extensionAction"]["payload"]["payloadJson"];
+    assert_eq!(
+        serde_json::from_str::<Value>(payload.as_str().unwrap()).unwrap(),
+        json!({"released":true})
+    );
+    let cancelled = wait_for_terminal_operation(&ddb, &worker, V2_TEST_CONTROL_TOKEN);
+    assert_eq!(cancelled["state"], "OPERATION_STATE_CANCELLED");
+    assert!(cancelled["result"].is_null());
+}
+
+#[test]
+fn passive_plugin_tracks_native_stop_and_resume_without_debugger_services() {
+    use support::{build_real_loop_example, real_test_guard, BinarySessionSpec};
+
+    if matches!(std::process::Command::new("gdb").arg("--version").output(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("Skipping native subscription test because GDB is absent");
+        return;
+    }
+    let _guard = real_test_guard();
+    let fixture = build_real_loop_example();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, sha) = install_python_plugin(
+        dir.path(),
+        r#"
+from ddb_plugin import Provider, serve
+worker = Provider("lab.observe.worker", "Worker", "Visible thread", {"type":"object"}, {})
+def observe(runtime, event):
+    state = {"sequence": event["sequence"], "server": event["server"]}
+    for session in event["sessions"] or []:
+        for thread in session["threads"]:
+            state.update(session=session["session"], thread=thread["thread"],
+                         status=thread["status"], stop=thread["stop"])
+    runtime.publish(worker.id, state)
+serve("lab.observe", "1", [worker], protocol=2, on_execution=observe)
+"#,
+    );
+    let config = json!([{
+        "id":"lab.observe", "path":path, "sha256":sha, "protocol":2,
+        "execution_tags":["*"], "services":[]
+    }]);
+    let mut ddb = DdbProcess::spawn_real_binary_with_v2_conf(
+        &[BinarySessionSpec {
+            tag: "observer",
+            alias: "observer",
+            hash: "observer",
+            pid: 9305,
+            ip: "127.0.0.1",
+            start_delay_ms: 0,
+            binary_path: fixture.binary_path.to_str().unwrap(),
+            binary_args: vec!["--sleep-ms".into(), "25".into()],
+            stop_at_entry: true,
+        }],
+        &format!("  plugins: {config}"),
+    );
+    ddb.wait_for_sessions_len(1);
+    ddb.wait_for_stdout_count("*stopped", 1);
+    let stopped = wait_for_extension(&ddb, "lab.observe.worker", "stopped");
+    let (status, response) = ddb.api_post_json_with_bearer(
+        &rpc("DebuggerService", "GetExecutionState"),
+        &json!({"target":{"thread":{"threadId":stopped["thread"]}}}),
+        V2_TEST_READ_TOKEN,
+    );
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let state = &response["executionState"];
+    let key = format!(
+        "{}@{}",
+        state["executionStateId"].as_str().unwrap(),
+        proto_u64(&state["revision"]).unwrap()
+    );
+    assert_eq!(stopped["stop"], key);
+
+    // The client alone has control. The plugin receives a replacement snapshot.
+    let (status, admission) = ddb.api_post_json_with_bearer(
+        &rpc("DebuggerControlService", "Execute"),
+        &json!({
+            "context":{"idempotencyKey":"observer-resume"},
+            "target":{"session":{"sessionId":stopped["session"]}},
+            "action":"EXECUTION_ACTION_CONTINUE"
+        }),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(status, StatusCode::OK, "{admission}");
+    let op = wait_for_terminal_operation(
+        &ddb,
+        admission["operation"]["operationId"].as_str().unwrap(),
+        V2_TEST_CONTROL_TOKEN,
+    );
+    assert_eq!(op["state"], "OPERATION_STATE_COMPLETED", "{op}");
+    let running = wait_for_extension(&ddb, "lab.observe.worker", "running");
+    for field in ["server", "session", "thread"] {
+        assert_eq!(running[field], stopped[field]);
+    }
+    assert!(running["sequence"].as_u64().unwrap() > stopped["sequence"].as_u64().unwrap());
+    assert_eq!(running.get("stop"), Some(&Value::Null));
 }

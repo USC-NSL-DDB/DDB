@@ -157,6 +157,17 @@ impl DdbProcess {
         Self::spawn_with_config("ddb-real-integration.yaml", config_contents)
     }
 
+    pub fn spawn_real_binary_with_v2_conf(
+        sessions: &[BinarySessionSpec<'_>],
+        conf_entries: &str,
+    ) -> Self {
+        let config = with_v2_auth(render_real_binary_config(sessions, "gdb"));
+        Self::spawn_with_config(
+            "ddb-real-v2-integration.yaml",
+            with_conf_entries(config, conf_entries),
+        )
+    }
+
     pub fn spawn_real_binary_sessions_with_v2_auth(
         backend: &str,
         sessions: &[BinarySessionSpec<'_>],

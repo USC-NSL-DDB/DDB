@@ -115,6 +115,10 @@ impl Connection {
         (connection, router)
     }
 
+    pub(super) fn supports_cancellation(&self) -> bool {
+        self.live
+    }
+
     pub(super) fn available(&self) -> bool {
         *self.alive.borrow() && !self.commands.is_closed()
     }
@@ -144,6 +148,14 @@ impl Connection {
             } else {
                 Value::Null
             };
+        }
+        // Re-encoding JSON can expand numbers and escaping. Check the complete
+        // envelope before the shared writer sees it or a slot is registered.
+        if serde_json::to_writer(&mut vec![0; wire::MAX_BYTES][..], &message).is_err() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "plugin invocation exceeds wire limit",
+            ));
         }
         let (replies, mut rx) = mpsc::channel(1);
         let slot = Slot {
@@ -311,14 +323,19 @@ impl Router {
         }
     }
 
-    pub(super) fn start(mut self, peer: Peer, model: Weak<RuntimeModel>) {
+    pub(super) fn start(
+        mut self,
+        peer: Peer,
+        model: Weak<RuntimeModel>,
+        mut updates: Option<super::subscription::Updates>,
+    ) {
         tokio::spawn(async move {
             let Peer {
                 mut input,
                 mut output,
                 alive,
                 lifetime,
-                ..
+                epoch,
             } = peer;
             let (tx, rx) = mpsc::channel(1);
             let (out, mut messages) = mpsc::channel(QUEUE);
@@ -330,7 +347,13 @@ impl Router {
                 }
             };
             let writer = async {
-                while let Some(message) = messages.recv().await {
+                loop {
+                    let message = tokio::select! {
+                        biased;
+                        value = messages.recv() => value,
+                        event = super::subscription::next(&mut updates, &epoch) => event,
+                    };
+                    let Some(message) = message else { break };
                     if !matches!(
                         timeout(DEADLINE, wire::send(&mut input, message)).await,
                         Ok(Ok(()))
