@@ -345,10 +345,18 @@ Conf:
 ```
 
 Start `ddb tui workers.yaml` or `ddb serve workers.yaml`. Use one trusted
-local executable, one matching local binary and one service group. Leave
-`StaticSessions` and `ServiceDiscovery` unset. Select the workers group
+local executable, one matching local binary and one service group for discovery.
+Leave `ServiceDiscovery` unset. Select the workers group
 when adding a breakpoint. Continue the stopped sessions and watch for
 new sessions as the application changes.
+
+You can keep a fixed caller in `StaticSessions` while the plugin follows a
+changing group of servers. Give each static session a unique nonempty tag,
+a nonempty group hash, a group alias distinct from the discovered group
+and a detach policy. DDB rejects an entire discovery sample if a target
+reuses a static tag or the discovered group hash overlaps a static group.
+Changes in discovery membership only retire sessions from that provider.
+Select the server group explicitly to keep a breakpoint off the caller.
 
 Publication and admission use the same sample. A slow admission can skip intermediate samples. The host stages a verified package in a private directory. Only the explicit attach grant enables remote pipes. The package receives a clean environment and can read non-secret string settings from `settings.json` beside its executable.
 
