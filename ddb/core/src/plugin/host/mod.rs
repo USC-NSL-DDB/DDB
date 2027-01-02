@@ -1,6 +1,7 @@
 //! Installed plugins adapt to the same registry and operation store as linked
 //! providers. Only the host can mint a callback for an admitted operation.
 mod artifact;
+mod duplex;
 mod source;
 pub(crate) use source::{Attachment, Role, Source, Sources};
 
@@ -46,7 +47,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::shutdown::ShutdownCtrl;
-use wire::Connection;
+use duplex::Connection;
+use tokio::sync::watch;
+
+fn default_protocol() -> u32 {
+    1
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +66,8 @@ enum Service {
 pub(crate) struct Package {
     id: String,
     path: PathBuf,
+    #[serde(default = "default_protocol")]
+    protocol: u32,
     sha256: String,
     #[serde(default = "default_roles")]
     roles: BTreeSet<Role>,
@@ -81,6 +89,8 @@ struct Registration {
     id: String,
     release: String,
     providers: Vec<ProviderSpec>,
+    #[serde(default)]
+    subscriptions: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +117,7 @@ struct ActionSpec {
 pub(crate) async fn load(
     packages: &[Package],
     shutdown: &ShutdownCtrl,
+    model: &Arc<crate::state::RuntimeModel>,
 ) -> Result<Vec<Arc<dyn ExtensionProvider>>> {
     ensure!(packages.len() <= 16, "too many installed plugins");
     let mut names = BTreeSet::new();
@@ -114,24 +125,33 @@ pub(crate) async fn load(
     for package in packages {
         ensure!(package.path.is_absolute(), "plugin path must be absolute");
         ensure!(names.insert(&package.id), "duplicate plugin package");
+        ensure!(
+            matches!(package.protocol, 1 | 2),
+            "unsupported plugin protocol"
+        );
+        ensure!(
+            package.protocol == 1 || package.roles.contains(&Role::Actions),
+            "v2 requires the actions role"
+        );
         if !package.roles.contains(&Role::Actions) {
             continue;
         }
-        let (connection, registration) = Connection::open(package, shutdown.subscribe()).await?;
-        let connection = Arc::new(connection);
+        let (peer, registration) = wire::Peer::open(package, shutdown.subscribe()).await?;
+        let (connection, mut router) = Connection::channel(&peer, package.protocol == 2);
         ensure!(
             !registration.providers.is_empty()
                 && providers.len() + registration.providers.len() <= MAX_EXTENSIONS,
             "invalid installed provider count"
         );
         for spec in registration.providers {
-            providers.push(Arc::new(InstalledProvider::new(
-                connection.clone(),
-                package,
-                &registration.release,
-                spec,
-            )?));
+            let (provider, sink) =
+                InstalledProvider::new(connection.clone(), package, &registration.release, spec)?;
+            router
+                .sinks
+                .insert(provider.descriptor.extension_id.clone(), sink);
+            providers.push(Arc::new(provider));
         }
+        router.start(peer, Arc::downgrade(model));
     }
     Ok(providers)
 }
@@ -146,7 +166,7 @@ struct Action {
 struct InstalledProvider {
     descriptor: ExtensionDescriptor,
     schemas: Vec<ExtensionSchema>,
-    state: ExtensionPayload,
+    state: watch::Receiver<ExtensionPayload>,
     actions: BTreeMap<String, Action>,
     connection: Arc<Connection>,
 }
@@ -199,15 +219,16 @@ impl InstalledProvider {
         package: &Package,
         release: &str,
         spec: ProviderSpec,
-    ) -> Result<Self> {
+    ) -> Result<(Self, StateSink)> {
         ensure!(
             spec.id.starts_with(&format!("{}.", package.id)),
             "provider outside plugin namespace"
         );
         ensure!(spec.actions.len() <= MAX_ACTIONS, "too many plugin actions");
         let root = schema(format!("urn:ddb:{}:state", spec.id), &spec.state_schema)?;
+        let contract = validator(&spec.state_schema)?;
         ensure!(
-            validator(&spec.state_schema)?.is_valid(&spec.state),
+            contract.is_valid(&spec.state),
             "plugin state violates schema"
         );
         let mut descriptor = ExtensionDescriptor {
@@ -256,13 +277,46 @@ impl InstalledProvider {
             );
             schemas.extend([request, response]);
         }
-        Ok(Self {
-            descriptor,
-            schemas,
-            state,
-            actions,
-            connection,
-        })
+        let (sender, state) = watch::channel(state);
+        Ok((
+            Self {
+                descriptor,
+                schemas,
+                state,
+                actions,
+                connection,
+            },
+            StateSink {
+                contract,
+                sender,
+                seq: 0,
+            },
+        ))
+    }
+}
+
+struct StateSink {
+    contract: jsonschema::Validator,
+    sender: watch::Sender<ExtensionPayload>,
+    seq: u64,
+}
+
+impl StateSink {
+    fn publish(&mut self, seq: u64, value: Value) -> Result<bool> {
+        ensure!(
+            self.seq.checked_add(1) == Some(seq),
+            "out of sequence publication"
+        );
+        ensure!(self.contract.is_valid(&value), "invalid plugin state");
+        self.seq = seq;
+        let next = Some(Payload::PayloadJson(value.to_string()));
+        Ok(self.sender.send_if_modified(|current| {
+            if current.payload == next {
+                return false;
+            }
+            current.payload = next;
+            true
+        }))
     }
 }
 
@@ -291,7 +345,7 @@ impl ExtensionProvider for InstalledProvider {
                 "plugin disconnected",
             ));
         }
-        Ok(vec![self.state.clone()])
+        Ok(vec![self.state.borrow().clone()])
     }
 
     fn requires_stopped_thread(&self, action_id: &str) -> bool {

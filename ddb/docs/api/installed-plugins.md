@@ -126,3 +126,39 @@ excluding LF. Reserve stdout for protocol messages. The SDK defines the
 This version supports startup state and request/response actions. Operation
 events come from DDB. Live provider streams, plugin-initiated control and hot
 reload are outside v1.
+
+## Protocol v2
+
+Set `protocol: 2` on the package to opt in. The default stays at 1. Both
+versions use the same install, supervision, framing, registry, schemas and
+action admission. The default `actions` role starts the persistent worker,
+including for a state-only package. If configured, the `events` and
+`observations` source roles still use their own processes and contracts.
+
+- DDB sends `hello` with `versions: [2]`, the configured string map
+  `settings`, `max_in_flight: 4`, `max_callbacks: 4` and `subscriptions: []`.
+  Respond with `register`, version 2 and the same fields as v1. All providers
+  in this registration share the process. Keep secrets out of settings.
+- Each `invoke` adds `binding`. For a granted stack action DDB supplies
+  `{server, session, thread, stop}` from the admitted inspection. Otherwise
+  the value is null. Only that call may request frames. Up to four sequential
+  reads share its five-second deadline and 96 KiB total callback payload
+  budget. Individual reads retain the 48 KiB limit. A failed read invalidates
+  the action result. Finish with `error`.
+- Different calls may finish in any order. A fifth concurrent call returns
+  unavailable. When an invocation expires or is dropped DDB revokes access,
+  sends `cancel` with the epoch and call ID and discards late results. End
+  the handler with one terminal reply. Ignore a cancellation that crosses
+  your reply. DDB holds the slot until the reply arrives and retires the
+  package if it takes more than five additional seconds.
+- The worker can send a complete replacement at any time, for example
+  `{"type":"publish","epoch":"…","provider":"org.example.demo.info","seq":1,"value":{"release":"1.1.0"}}`.
+  Start at one for **each provider** and increment by one, including for
+  identical data. DDB validates the registered schema, caches the latest
+  value and notifies readers when it changes. Read it through
+  `ListExtensionStates` using the public server and extension revision.
+  Wire counters belong to one worker epoch.
+- Invalid messages, a blocked writer or disconnect retire the package.
+  DDB withdraws its live states. Restart DDB for a fresh epoch. Durable
+  evidence belongs in the execution history. Never infer continued coverage
+  from the last state a client cached.

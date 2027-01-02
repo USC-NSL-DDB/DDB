@@ -1,4 +1,11 @@
 use super::*;
+
+async fn load(
+    packages: &[Package],
+    shutdown: &ShutdownCtrl,
+) -> Result<Vec<Arc<dyn ExtensionProvider>>> {
+    super::load(packages, shutdown, &crate::state::RuntimeModel::new()).await
+}
 use ddb_api_extension::{ExtensionRegistry, InvocationError};
 use serde_json::json;
 use std::{
@@ -64,6 +71,7 @@ fn package(path: &std::path::Path, peer: &str) -> Package {
     fs::write(path, peer).unwrap();
     Package {
         id: "example.probe".into(),
+        protocol: 1,
         path: path.into(),
         roles: default_roles(),
         attach: None,
@@ -85,6 +93,9 @@ struct Reads(AtomicUsize);
 
 #[async_trait]
 impl InvocationServices for Reads {
+    fn stop_binding(&self) -> Option<Value> {
+        Some(json!({"server":"ddb","session":"worker","thread":"thread","stop":"s@1"}))
+    }
     async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError> {
         assert_eq!(limit, 2);
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -262,4 +273,147 @@ async fn shutdown_drops_an_outstanding_callback_before_the_exchange_deadline() {
         result,
         Err(InvocationError::Provider(ProviderErrorKind::Unavailable))
     ));
+}
+
+fn live_peer() -> String {
+    let (intro, _) = PEER.split_once("for line in sys.stdin:").unwrap();
+    let intro = intro
+        .replace("[1]", "[2]")
+        .replace("version=1,", "version=2,");
+    intro
+        + r#"
+assert hello["max_callbacks"]==4 and hello["max_in_flight"]==4
+assert hello["settings"]=={"group":"workers"}
+waiting = None
+for line in sys.stdin:
+    msg=json.loads(line)
+    call=msg["call"]
+    if msg["type"]=="cancel":
+        send(type="error",call=call,epoch=epoch)
+        continue
+    mode=msg["payload"]["mode"]
+    if mode=="stalled":
+        continue
+    if mode=="first":
+        waiting=call
+        continue
+    if mode=="ping":
+        assert msg["binding"] is None
+        send(type="result",call=call,epoch=epoch,value={"id":2})
+        if waiting:
+            send(type="result",call=waiting,epoch=epoch,value={"id":1})
+            waiting=None
+        continue
+    if mode=="escalate":
+        send(type="list_frames",call=call,epoch=epoch,limit=2)
+        continue
+    if mode in ("skip","invalid","foreign","duplicate"):
+        update=dict(type="publish",epoch=epoch,provider=worker["id"],seq=1,value={})
+        if mode=="skip": update["seq"]=2
+        if mode=="invalid": update["value"]=42
+        if mode=="foreign": update["provider"]="other.provider"
+        if mode=="duplicate": send(**update)
+        send(**update)
+        continue
+    assert msg["binding"]["stop"]=="s@1"
+    for i in range(5 if mode=="fifth" else 2):
+        send(type="list_frames",epoch=epoch,call=call,limit=2)
+        answer=json.loads(input())
+        assert answer["call"]==call and answer["type"]=="frames"
+    send(type="publish",epoch=epoch,provider=other["id"],seq=1,value={"reads":2})
+    send(type="result",call=call,epoch=epoch,value={"ok":True})
+"#
+}
+
+async fn live_registry(shutdown: &ShutdownCtrl) -> ExtensionRegistry {
+    let dir = tempfile::tempdir().unwrap();
+    let mut pkg = package(&dir.path().join("peer"), &live_peer());
+    pkg.protocol = 2;
+    pkg.settings.insert("group".into(), "workers".into());
+    ExtensionRegistry::new(load(&[pkg], shutdown).await.unwrap(), 65536).unwrap()
+}
+
+#[tokio::test]
+async fn overlapping_providers_reverse_replies_and_share_live_state() {
+    let shutdown = ShutdownCtrl::new();
+    let api = live_registry(&shutdown).await;
+    let reads = Reads::default();
+    let mut first = Box::pin(api.invoke_with_services(request("first"), 65536, &reads));
+    assert!(futures::poll!(&mut first).is_pending());
+    let second = api.invoke(request("ping"), 65536).await.unwrap();
+    assert_eq!(
+        second.payload,
+        Some(Payload::PayloadJson(json!({"id":2}).to_string()))
+    );
+    assert_eq!(
+        first.await.unwrap().payload,
+        Some(Payload::PayloadJson(json!({"id":1}).to_string()))
+    );
+    api.invoke_with_services(request("normal"), 65536, &reads)
+        .await
+        .unwrap();
+    assert_eq!(reads.0.load(Ordering::SeqCst), 2);
+    let states = api.collect_states().states;
+    let info = states
+        .iter()
+        .find(|s| s.extension_id == "example.probe.info")
+        .unwrap();
+    assert_eq!(
+        info.payloads[0].payload,
+        Some(Payload::PayloadJson(json!({"reads":2}).to_string()))
+    );
+}
+
+#[tokio::test]
+async fn saturation_rejects_new_calls_and_cancellation_recovers_capacity() {
+    let shutdown = ShutdownCtrl::new();
+    let api = live_registry(&shutdown).await;
+    let reads = Reads::default();
+    let mut pending = Vec::new();
+    for _ in 0..duplex::MAX_CALLS {
+        let mut call = Box::pin(api.invoke_with_services(request("stalled"), 65536, &reads));
+        assert!(futures::poll!(&mut call).is_pending());
+        pending.push(call);
+    }
+    assert!(api.invoke(request("ping"), 65536).await.is_err());
+    pending.pop();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while api.invoke(request("ping"), 65536).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending);
+    assert_eq!(reads.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn invalid_publications_and_out_of_budget_calls_retire_only_the_offending_peer() {
+    let shutdown = ShutdownCtrl::new();
+    let healthy = live_registry(&shutdown).await;
+    for mode in [
+        "skip",
+        "duplicate",
+        "invalid",
+        "foreign",
+        "escalate",
+        "fifth",
+    ] {
+        let api = live_registry(&shutdown).await;
+        let reads = Reads::default();
+        assert!(
+            api.invoke_with_services(request(mode), 65536, &reads)
+                .await
+                .is_err(),
+            "{mode}"
+        );
+        assert_eq!(
+            reads.0.load(Ordering::SeqCst),
+            if mode == "fifth" { 4 } else { 0 },
+            "{mode}"
+        );
+        assert!(api.collect_states().states.is_empty());
+        healthy.invoke(request("ping"), 65536).await.unwrap();
+    }
 }

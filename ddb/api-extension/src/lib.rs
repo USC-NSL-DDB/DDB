@@ -110,6 +110,11 @@ pub enum ProviderErrorKind {
 /// Providers cannot supply a different target or obtain a debugger handle.
 #[async_trait]
 pub trait InvocationServices: Send + Sync {
+    /// Detached identity of the stop pinned by the host, if any.
+    fn stop_binding(&self) -> Option<Value> {
+        None
+    }
+
     /// Return a detached stack snapshot. The requested limit must be 1..=32.
     async fn list_frames(&self, limit: u32) -> Result<Value, ProviderError>;
 }
