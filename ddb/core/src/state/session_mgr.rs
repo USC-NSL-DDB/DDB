@@ -430,15 +430,21 @@ impl SessionMeta {
     }
 
     #[inline]
+    pub(crate) fn has_threads(&self) -> bool {
+        !self.t_status.is_empty()
+    }
+
     pub fn all_threads_stopped(&self) -> bool {
-        self.t_status
-            .values()
-            .all(|status| *status == ThreadStatus::STOPPED)
+        self.has_threads()
+            && self
+                .t_status
+                .values()
+                .all(|status| *status == ThreadStatus::STOPPED)
     }
 
     pub(crate) fn all_threads_running(&self) -> bool {
         // An empty thread list is unknown, not evidence that execution resumed.
-        !self.t_status.is_empty()
+        self.has_threads()
             && self
                 .t_status
                 .values()

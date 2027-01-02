@@ -87,6 +87,18 @@ Reuse the existing operation admission, authentication, idempotency, frame guard
 and generated contract machinery. Extend existing integration scenarios where
 possible instead of introducing duplicate test harnesses.
 
+## Remote session state after transport loss
+
+An active debugger with no known target threads reports `SESSION_STATUS_READY`
+and a status detail explaining that no threads are known. The debugger can
+still accept commands. The application’s execution state is unknown. Check
+the target identity and current threads before attempting inspection.
+
+Detach cleanly before closing a remote pipe. A lost connection can leave a
+software breakpoint in the application even after the tracer disappears.
+The next call through that instruction may terminate the process. Use
+disposable replicas for these tests. See [#168](https://github.com/USC-NSL-DDB/DDB/issues/168).
+
 ## Greeter manual-testing regressions
 
 Follow-up work stays on the same backend and adapter branches. The test

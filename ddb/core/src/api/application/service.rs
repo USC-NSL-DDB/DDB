@@ -3161,6 +3161,12 @@ mod tests {
         model
             .register_session(42, "worker", Some(identity.clone()))
             .await;
+        model.register_thread_group(42, "i1").await.unwrap();
+        model.register_thread(42, 10, "i1").await.unwrap();
+        model
+            .update_thread_statuses(42, &[10], ThreadStatus::STOPPED)
+            .await
+            .unwrap();
         drop(model.register_service_group(42, &identity).await);
         let group = model.group_id_by_session(42).unwrap();
         let catalog = Arc::new(SourceCatalog::new());
@@ -3929,6 +3935,32 @@ mod tests {
         )
         .await;
         assert!(breakpoint_deleted.resource_revision > breakpoint_hit.resource_revision);
+    }
+
+    #[tokio::test]
+    async fn losing_the_last_thread_is_not_a_confirmed_stop() {
+        use ddb_api_types::v2::SessionStatus;
+
+        let model = RuntimeModel::new();
+        model.register_session(42, "worker", None).await;
+        model.complete_session_activation(42, None).await;
+        model.register_thread_group(42, "i1").await.unwrap();
+        model.register_thread(42, 10, "i1").await.unwrap();
+        model
+            .update_thread_statuses(42, &[10], ThreadStatus::RUNNING)
+            .await
+            .unwrap();
+        let service = service(Arc::clone(&model));
+        model.exit_thread_group(42, "i1").await.unwrap();
+        let session = service
+            .list_sessions(ListSessionsRequest::default())
+            .await
+            .unwrap()
+            .sessions
+            .remove(0);
+        assert_eq!(session.status(), SessionStatus::Ready);
+        assert!(session.status_detail.is_some());
+        assert_eq!(model.all_threads_stopped(42).await, Some(false));
     }
 
     #[tokio::test]

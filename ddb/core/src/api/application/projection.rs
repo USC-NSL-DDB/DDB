@@ -62,13 +62,17 @@ impl<'a> ProjectionContext<'a> {
         let status = match view.status.as_str() {
             _ if view.starting => SessionStatus::Starting,
             "OFF" => SessionStatus::Exited,
+            "ON" if !view.has_threads => SessionStatus::Ready,
             "ON" if view.all_threads_stopped => SessionStatus::Stopped,
             "ON" => SessionStatus::Running,
             _ => SessionStatus::Failed,
         };
-        let status_detail = view
-            .in_custom_context
-            .then(|| "ddb custom distributed context is active".to_string());
+        let status_detail = if status == SessionStatus::Ready {
+            Some("No target threads are currently known".to_string())
+        } else {
+            view.in_custom_context
+                .then(|| "ddb custom distributed context is active".to_string())
+        };
         let mut session = Session {
             session_id,
             tag: view.tag.clone(),
@@ -806,7 +810,8 @@ mod tests {
                 },
                 selected_thread_id: None,
                 in_custom_context: false,
-                all_threads_stopped: true,
+                has_threads: false,
+                all_threads_stopped: false,
             })
             .unwrap();
 
