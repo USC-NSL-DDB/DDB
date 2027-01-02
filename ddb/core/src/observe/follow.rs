@@ -324,4 +324,7 @@ mod tests {
             .is_empty());
         assert_eq!(provider.as_deref(), Some("example.source"));
         let mut changed = snapshot(vec![valid]).unwrap();
-        changed.pro
+        changed.provider = "another.source".into();
+        assert!(candidates(changed, &config, "/bin/sh", &mut provider).is_err());
+    }
+}
