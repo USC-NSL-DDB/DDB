@@ -19,6 +19,7 @@ pub(crate) mod events;
 pub(crate) mod follow;
 pub(crate) mod provider;
 pub(crate) mod publication;
+pub(crate) mod runtime;
 
 const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
 const REQUEST: &[u8] = b"{\"version\":1,\"operation\":\"snapshot\"}\n";

@@ -61,6 +61,13 @@ async fn main() -> Result<()> {
     let command_workers = args.command_workers;
 
     match args.command {
+        Some(Command::Runtime(options)) => {
+            anyhow::ensure!(
+                args.config.is_none(),
+                "runtime does not take a configuration path"
+            );
+            observe::runtime::run(options).await
+        }
         Some(Command::Follow(options)) => {
             anyhow::ensure!(
                 args.config.is_none(),
