@@ -2228,11 +2228,25 @@ fn execution_command(request: &ExecuteRequest) -> Result<String, ApplicationErro
         )
     })?;
     match action {
-        ExecutionAction::Continue => no_execution_argument(request, "-record-time-and-continue"),
-        ExecutionAction::Interrupt => no_execution_argument(request, "-exec-interrupt"),
-        ExecutionAction::Next => no_execution_argument(request, "-record-time-and-next"),
-        ExecutionAction::StepIn => no_execution_argument(request, "-record-time-and-step"),
-        ExecutionAction::StepOut => no_execution_argument(request, "-record-time-and-finish"),
+        ExecutionAction::Continue => no_execution_argument(
+            request,
+            crate::debugger::operations::Motion::Continue.command(),
+        ),
+        ExecutionAction::Interrupt => no_execution_argument(
+            request,
+            crate::debugger::operations::Motion::Pause.command(),
+        ),
+        ExecutionAction::Next => {
+            no_execution_argument(request, crate::debugger::operations::Motion::Next.command())
+        }
+        ExecutionAction::StepIn => no_execution_argument(
+            request,
+            crate::debugger::operations::Motion::StepIn.command(),
+        ),
+        ExecutionAction::StepOut => no_execution_argument(
+            request,
+            crate::debugger::operations::Motion::StepOut.command(),
+        ),
         ExecutionAction::Jump => {
             if request.signal_name.is_some() {
                 return Err(ApplicationError::invalid(

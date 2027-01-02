@@ -1,6 +1,7 @@
 pub mod gdb;
 pub mod lldb;
 pub mod mock;
+pub(crate) mod operations;
 pub mod protocol;
 
 use std::{

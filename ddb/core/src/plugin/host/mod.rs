@@ -24,7 +24,7 @@ fn default_roles() -> BTreeSet<Role> {
 mod tests;
 mod wire;
 
-pub(crate) use artifact::install;
+pub(crate) use artifact::{install, verified};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,6 +65,8 @@ enum Service {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct FieldSet {
+    #[serde(default)]
+    reader: Option<String>,
     function: String,
     fields: BTreeMap<String, Vec<String>>,
 }
@@ -156,7 +158,8 @@ pub(crate) async fn load(
                 );
                 Ok((
                     name.clone(),
-                    ddb_api_extension::FrameFields::new(set.function.clone(), set.fields.clone())?,
+                    ddb_api_extension::FrameFields::new(set.function.clone(), set.fields.clone())?
+                        .with_reader(set.reader.clone())?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;

@@ -110,6 +110,7 @@ pub enum ProviderErrorKind {
 /// variable and member names, never debugger expressions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameFields {
+    reader: Option<String>,
     function: String,
     paths: BTreeMap<String, Vec<String>>,
 }
@@ -140,7 +141,32 @@ impl FrameFields {
                 "invalid frame field paths",
             ));
         }
-        Ok(Self { function, paths })
+        Ok(Self {
+            function,
+            paths,
+            reader: None,
+        })
+    }
+
+    /// Select an operator-pinned reader. The invocation cannot change it.
+    pub fn with_reader(mut self, reader: Option<String>) -> Result<Self, ProviderError> {
+        if reader.as_ref().is_some_and(|id| {
+            !(1..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        }) {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "invalid debugger reader",
+            ));
+        }
+        self.reader = reader;
+        Ok(self)
+    }
+
+    pub fn reader(&self) -> Option<&str> {
+        self.reader.as_deref()
     }
 
     pub fn function(&self) -> &str {

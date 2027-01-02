@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 
-fn verified(source: &Path, digest: &str) -> Result<Vec<u8>> {
+pub(crate) fn verified(source: &Path, digest: &str) -> Result<Vec<u8>> {
     ensure!(
         fs::metadata(source)?.is_file(),
         "plugin must be a regular file"

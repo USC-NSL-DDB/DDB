@@ -34,8 +34,19 @@ pub enum BackendKind {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSetup {
+    /// Code trusted to run inside the debugger, separate from provider grants.
+    #[serde(default)]
+    pub readers: std::collections::BTreeMap<String, DebuggerReader>,
     #[serde(default)]
     pub commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DebuggerReader {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub minimum_major: u16,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -105,6 +116,18 @@ impl DebuggerConfig {
                 setup.commands.len() <= 128,
                 "at most 128 startup commands per backend are allowed"
             );
+            ensure!(setup.readers.len() <= 16, "too many debugger readers");
+            for (id, reader) in &setup.readers {
+                ensure!(
+                    (1..=64).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                        && reader.path.is_absolute()
+                        && reader.minimum_major > 0,
+                    "invalid debugger reader"
+                );
+            }
             for command in &setup.commands {
                 validate_text(command, "startup command", 16_384)?;
             }

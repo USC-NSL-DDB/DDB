@@ -24,8 +24,13 @@ class FieldTest(unittest.TestCase):
             exe = Path(directory) / "worker"
             subprocess.run(["c++", "-x", "c++", "-O0", "-g", "-o", exe, "-"],
                            input=PROGRAM, text=True, check=True)
+            reader = b"def read(frame, path): return -int(frame.read_var(path)['data']['x'])"
             commands = [
-                "set confirm off", f"source {RUNTIME}", "break consume", "run",
+                "set confirm off", f"source {RUNTIME}",
+                f"30-ddb-install-reader example 1 {reader.hex()}",
+                f"31-ddb-install-reader example 1 {reader.hex()}",
+                f"32-ddb-install-reader old 999 {reader.hex()}",
+                "break consume", "run",
                 "11-ddb-read-fields --thread 1 --frame 0 consume point.data.x point.data.y",
                 "12-ddb-read-fields consume point.data.x point.missing",
                 "13-ddb-read-fields consume point.data",
@@ -36,6 +41,9 @@ class FieldTest(unittest.TestCase):
                 "18-ddb-read-fields --frame 1 consume p.data.x",
                 "20-ddb-read-fields other point.data.x",
                 "19-ddb-read-fields consume point.data.x",
+                "33-ddb-read-fields --thread 1 --frame 0 consume @example point",
+                "34-ddb-read-fields consume @missing point",
+                "35-ddb-read-fields other @example point",
                 "-gdb-exit",
             ]
             result = subprocess.run(
@@ -44,6 +52,10 @@ class FieldTest(unittest.TestCase):
                 text=True, timeout=20, check=True,
             )
             output = result.stdout
+            self.assertIn("30^done", output)
+            self.assertIn('33^done,function="consume",v0="42"', output)
+            for number in (31, 32, 34, 35):
+                self.assertIn(f"{number}^error", output)
             self.assertIn('11^done,function="consume",v0="-42",v1="18446744073709551615"', output)
             self.assertIn("20^error", output)
             for number in range(12, 19):

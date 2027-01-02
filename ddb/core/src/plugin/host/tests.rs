@@ -543,6 +543,7 @@ for _ in sys.stdin:
         pkg.field_sets.insert(
             "input".into(),
             FieldSet {
+                reader: None,
                 function: "Queue::accept".into(),
                 fields: BTreeMap::from([(
                     "number".into(),

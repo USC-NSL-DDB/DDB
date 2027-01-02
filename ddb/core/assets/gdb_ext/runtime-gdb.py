@@ -792,6 +792,26 @@ class ScopeSymbolValue(gdb.Function):
         return symbols[int(ordinal)][1].value(gdb.selected_frame())
 
 
+# Readers are debugger code, explicitly trusted and pinned by the operator.
+_readers = {}
+
+
+class InstallReader(gdb.MICommand):
+    def __init__(self):
+        super().__init__("-ddb-install-reader")
+
+    def invoke(self, arguments):
+        name, minimum, source = arguments
+        if name in _readers or int(gdb.VERSION.split(".")[0]) < int(minimum):
+            raise gdb.GdbError("Duplicate reader or unsupported GDB version")
+        namespace = {"__name__": name}
+        exec(compile(bytes.fromhex(source), name, "exec"), namespace)
+        if not callable(namespace.get("read")):
+            raise gdb.GdbError("Expected read(frame, path)")
+        _readers[name] = namespace["read"]
+        return {}
+
+
 class ReadFieldsMICommand(gdb.MICommand):
     """Read integer leaves without evaluating text or calling inferior code."""
 
@@ -851,11 +871,15 @@ class ReadFieldsMICommand(gdb.MICommand):
 
     def invoke(self, arguments):
         frame = gdb.selected_frame()
+        reader = self.read
+        if len(arguments) > 1 and arguments[1].startswith("@"):
+            reader = _readers[arguments[1][1:]]
+            arguments = arguments[:1] + arguments[2:]
         if frame.level() != 0 or not 2 <= len(arguments) <= 9 or frame.name() != arguments[0]:
             raise gdb.GdbError("Expected named top frame and 1 to 8 paths")
         result = {"function": frame.name()}
         for index, path in enumerate(arguments[1:]):
-            result[f"v{index}"] = self.read(frame, path)
+            result[f"v{index}"] = str(reader(frame, path))
         return result
 
 
@@ -1452,6 +1476,7 @@ ListSignalsMICommand()
 InterruptIfRunningMICommand()
 
 ScopeSymbolValue()
+InstallReader()
 ReadFieldsMICommand()
 ListScopeVariablesMICommand()
 ScopeVarCreateMICommand()

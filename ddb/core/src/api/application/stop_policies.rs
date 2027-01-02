@@ -1008,7 +1008,7 @@ impl DdbApplicationService {
                         &stop,
                         CommandTarget::Session(peer),
                         peer,
-                        "-exec-interrupt",
+                        crate::debugger::operations::Motion::Pause.command(),
                         guard,
                         &format!("pause-{attempt}"),
                     )
@@ -1239,7 +1239,7 @@ impl DdbApplicationService {
             stop,
             CommandTarget::Thread(GlobalThreadId::new(stop.thread.global_id)),
             stop.thread.session_id,
-            "-record-time-and-continue",
+            crate::debugger::operations::Motion::Continue.command(),
             guard,
             "logpoint",
         )
