@@ -5589,7 +5589,7 @@
         ],
         "x-ddb-protobuf-method": "/ddb.api.v2.DebuggerControlService/InvokeExtensionAction",
         "x-ddb-registry-key": "DebuggerControlService.InvokeExtensionAction",
-        "x-ddb-required-scope": "control"
+        "x-ddb-required-scope": "read"
       }
     },
     "/api/v2/rpc/ddb.api.v2.DebuggerControlService/RunDistributedBacktrace": {

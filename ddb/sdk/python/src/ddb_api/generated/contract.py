@@ -57,7 +57,7 @@ METHODS: dict[str, MethodSpec] = {
     "DebuggerControlService.DeleteBreakpoint": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/DeleteBreakpoint", False, "control"),
     "DebuggerControlService.ExecuteRawCommand": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/ExecuteRawCommand", False, "control"),
     "DebuggerControlService.RunDistributedBacktrace": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/RunDistributedBacktrace", False, "control"),
-    "DebuggerControlService.InvokeExtensionAction": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/InvokeExtensionAction", False, "control"),
+    "DebuggerControlService.InvokeExtensionAction": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/InvokeExtensionAction", False, "read"),
     "DebuggerControlService.CancelOperation": MethodSpec("/api/v2/rpc/ddb.api.v2.DebuggerControlService/CancelOperation", False, "control"),
     "DdbAdminService.GetHealth": MethodSpec("/api/v2/rpc/ddb.api.v2.DdbAdminService/GetHealth", False, None),
     "DdbAdminService.GetReadiness": MethodSpec("/api/v2/rpc/ddb.api.v2.DdbAdminService/GetReadiness", False, None),

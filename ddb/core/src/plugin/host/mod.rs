@@ -71,6 +71,8 @@ pub(crate) struct Package {
     protocol: u32,
     #[serde(default)]
     execution_tags: BTreeSet<String>,
+    #[serde(default)]
+    read_inspections: BTreeMap<String, BTreeSet<String>>,
     sha256: String,
     #[serde(default = "default_roles")]
     roles: BTreeSet<Role>,
@@ -111,6 +113,8 @@ struct ProviderSpec {
 #[serde(deny_unknown_fields)]
 struct ActionSpec {
     id: String,
+    #[serde(default)]
+    read_only: bool,
     title: String,
     services: BTreeSet<Service>,
     request: Value,
@@ -153,6 +157,10 @@ pub(crate) async fn load(
                         || package.execution_tags.len() == 1)),
             "expected v2 session tags or a single wildcard"
         );
+        ensure!(
+            package.protocol == 2 || package.read_inspections.is_empty(),
+            "read inspections require protocol v2"
+        );
         if !package.roles.contains(&Role::Actions) {
             continue;
         }
@@ -163,6 +171,17 @@ pub(crate) async fn load(
                 && providers.len() + registration.providers.len() <= MAX_EXTENSIONS,
             "invalid installed provider count"
         );
+        for (id, actions) in &package.read_inspections {
+            let spec = registration.providers.iter().find(|spec| &spec.id == id);
+            ensure!(
+                !actions.is_empty()
+                    && spec.is_some_and(|spec| actions.iter().all(|id| spec
+                        .actions
+                        .iter()
+                        .any(|action| &action.id == id && action.read_only))),
+                "unrecognized read-only inspection"
+            );
+        }
         for spec in registration.providers {
             let (provider, sink) =
                 InstalledProvider::new(connection.clone(), package, &registration.release, spec)?;
@@ -282,12 +301,27 @@ impl InstalledProvider {
             let request = schema(format!("{prefix}:request"), &action.request)?;
             let response = schema(format!("{prefix}:response"), &action.response)?;
             let frames = action.services.contains(&Service::ListFrames);
+            ensure!(
+                !action.read_only
+                    || (package.protocol == 2
+                        && action.services == BTreeSet::from([Service::ListFrames])),
+                "read-only actions require exactly the list_frames service"
+            );
+            let read = action.read_only
+                && package
+                    .read_inspections
+                    .get(&descriptor.extension_id)
+                    .is_some_and(|actions| actions.contains(&action.id));
             descriptor.actions.push(ExtensionActionDescriptor {
                 id: action.id.clone(),
                 title: action.title,
                 description: frames
                     .then(|| "Requires an exact stopped-thread target and stop key.".into()),
-                required_scope: PermissionScope::Control as i32,
+                required_scope: if read {
+                    PermissionScope::Read
+                } else {
+                    PermissionScope::Control
+                } as i32,
                 request_schema_uri: request.uri.clone(),
                 response_schema_uri: response.uri.clone(),
                 idempotent: false,
@@ -373,6 +407,10 @@ impl ExtensionProvider for InstalledProvider {
             ));
         }
         Ok(vec![self.state.borrow().clone()])
+    }
+
+    fn supports_cancellation(&self) -> bool {
+        self.connection.supports_cancellation()
     }
 
     fn requires_stopped_thread(&self, action_id: &str) -> bool {

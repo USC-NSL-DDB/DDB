@@ -115,6 +115,10 @@ impl Connection {
         (connection, router)
     }
 
+    pub(super) fn supports_cancellation(&self) -> bool {
+        self.live
+    }
+
     pub(super) fn available(&self) -> bool {
         *self.alive.borrow() && !self.commands.is_closed()
     }
@@ -144,6 +148,14 @@ impl Connection {
             } else {
                 Value::Null
             };
+        }
+        // Re-encoding JSON can expand numbers and escaping. Check the complete
+        // envelope before the shared writer sees it or a slot is registered.
+        if serde_json::to_writer(&mut vec![0; wire::MAX_BYTES][..], &message).is_err() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                "plugin invocation exceeds wire limit",
+            ));
         }
         let (replies, mut rx) = mpsc::channel(1);
         let slot = Slot {

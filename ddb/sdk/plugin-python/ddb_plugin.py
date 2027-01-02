@@ -33,6 +33,7 @@ class Action:
     response: Document
     handler: Callable[[Invocation, Document], Document]
     services: tuple[str, ...] = ()
+    read_only: bool = False
 
     def descriptor(self) -> Document:
         return {
@@ -41,6 +42,7 @@ class Action:
             "request": self.request,
             "response": self.response,
             "services": list(self.services),
+            **({"read_only": True} if self.read_only else {}),
         }
 
 

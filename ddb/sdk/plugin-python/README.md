@@ -46,7 +46,9 @@ with `gap` and `resync`. Do not infer individual transitions from a gap.
   on its own thread. Declare `services=("list_frames",)` on the action.
   `invocation.binding` identifies the admitted stop. Check
   `invocation.cancelled.is_set()` during long work and return promptly.
-  Keep the invocation local to that handler.
+  Keep the invocation local to that handler. A side-effect-free v2 stack
+  action may declare `read_only=True`. DDB still requires control unless
+  the operator approves that exact provider and action in `read_inspections`.
 
 The SDK defaults to protocol 1 for sequential actions and a single
 callback. Set `protocol=2` in `serve` and `protocol: 2` in the operator

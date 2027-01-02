@@ -121,7 +121,7 @@ macro_rules! implement_grpc_api {
         read_async { $( $read_async_name:ident: $read_async_request:ty => $read_async_response:ty, )* }
         sensitive_read_async { $( $sensitive_read_name:ident: $sensitive_read_request:ty => $sensitive_read_response:ty, )* }
         control_sync { $( $control_sync_name:ident: $control_sync_request:ty, )* }
-        control_async { $( $control_async_name:ident: $control_async_request:ty, )* }
+        control_async { $( $control_async_name:ident: $control_async_request:ty => $minimum:ident, )* }
     ) => {
         #[tonic::async_trait]
         impl DebuggerService for GrpcApi {
@@ -251,7 +251,7 @@ macro_rules! implement_grpc_api {
                 ) -> GrpcResult<v2::OperationAdmissionResponse> {
                     let started = Instant::now();
                     let request_bytes = request.get_ref().encoded_len();
-                    let result = match self.authorize(&request, v2::PermissionScope::Control) {
+                    let result = match self.authorize(&request, v2::PermissionScope::$minimum) {
                         Ok(principal) => self.application
                             .$control_async_name(&principal, request.into_inner())
                             .await
@@ -318,17 +318,18 @@ implement_grpc_api! {
         cancel_operation: v2::CancelOperationRequest,
     }
     control_async {
-        execute: v2::ExecuteRequest,
-        select_thread: v2::SelectThreadRequest,
-        evaluate: v2::EvaluateRequest,
-        set_variable: v2::SetVariableRequest,
-        configure_debugger: v2::ConfigureDebuggerRequest,
-        create_breakpoint: v2::CreateBreakpointRequest,
-        update_breakpoint: v2::UpdateBreakpointRequest,
-        delete_breakpoint: v2::DeleteBreakpointRequest,
-        execute_raw_command: v2::ExecuteRawCommandRequest,
-        run_distributed_backtrace: v2::RunDistributedBacktraceRequest,
-        invoke_extension_action: v2::InvokeExtensionActionRequest,
+        execute: v2::ExecuteRequest => Control,
+        select_thread: v2::SelectThreadRequest => Control,
+        evaluate: v2::EvaluateRequest => Control,
+        set_variable: v2::SetVariableRequest => Control,
+        configure_debugger: v2::ConfigureDebuggerRequest => Control,
+        create_breakpoint: v2::CreateBreakpointRequest => Control,
+        update_breakpoint: v2::UpdateBreakpointRequest => Control,
+        delete_breakpoint: v2::DeleteBreakpointRequest => Control,
+        execute_raw_command: v2::ExecuteRawCommandRequest => Control,
+        run_distributed_backtrace: v2::RunDistributedBacktraceRequest => Control,
+        // The registry enforces the stronger scope of each action before admission.
+        invoke_extension_action: v2::InvokeExtensionActionRequest => Read,
     }
 }
 

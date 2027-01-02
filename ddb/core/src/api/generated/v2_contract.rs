@@ -255,6 +255,10 @@ fn v2_contract_router(authorization: &Arc<ApiAuthorization>) -> Router<ApiState>
             post(v2_get_extension_schema),
         )
         .route(
+            V2_DEBUGGER_CONTROL_SERVICE_INVOKE_EXTENSION_ACTION_PATH,
+            post(v2_invoke_extension_action),
+        )
+        .route(
             V2_DDB_EVENT_SERVICE_SUBSCRIBE_STATE_EVENTS_PATH,
             post(v2_subscribe_state_events),
         )
@@ -301,10 +305,6 @@ fn v2_contract_router(authorization: &Arc<ApiAuthorization>) -> Router<ApiState>
         .route(
             V2_DEBUGGER_CONTROL_SERVICE_RUN_DISTRIBUTED_BACKTRACE_PATH,
             post(v2_run_distributed_backtrace),
-        )
-        .route(
-            V2_DEBUGGER_CONTROL_SERVICE_INVOKE_EXTENSION_ACTION_PATH,
-            post(v2_invoke_extension_action),
         )
         .route(
             V2_DEBUGGER_CONTROL_SERVICE_CANCEL_OPERATION_PATH,

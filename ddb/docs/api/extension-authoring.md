@@ -34,7 +34,8 @@ share the same extension registry.
   such as `org.example.workers`. Renaming it creates a new extension.
 - Action, presentation, and column IDs are stable local ASCII identifiers.
 - Extension state currently requires exactly `READ`. Each action independently
-  requires `CONTROL` or `ADMIN`.
+  requires `CONTROL` or `ADMIN` by default. A pinned inspection may require
+  `READ` under the [installed plugin approval rules](installed-plugins.md).
 - `minimum_api_version` is currently `v2`; `maximum_api_version` is omitted or
   `v2`.
 - Schema identifiers are absolute, whitespace-free URIs. A URN is valid.

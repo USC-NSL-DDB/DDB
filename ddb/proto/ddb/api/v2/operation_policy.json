@@ -19,7 +19,9 @@
     },
     "DebuggerControlService": {
       "defaultScope": "control",
-      "methodScopes": {}
+      "methodScopes": {
+        "InvokeExtensionAction": "read"
+      }
     },
     "DdbAdminService": {
       "defaultScope": "admin",
