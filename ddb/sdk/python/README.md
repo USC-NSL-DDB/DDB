@@ -41,6 +41,35 @@ from the Rust workspace with:
 cargo run -p ddb-api-codegen -- generate
 ```
 
+## Follow a call across stopped workers
+
+A runtime provider can link a stopped caller to a stopped handler with
+observed evidence, such as the same unique request ID. Start with a runtime
+reference returned by the backend. A read token is sufficient.
+
+```python
+from ddb_api.runtime import linked_stacks
+
+for worker in linked_stacks(client, "example.http.calls", ref, relationship="calls"):
+    print(worker["id"], worker["frames"][0]["functionName"])
+```
+
+This reads live stacks from up to 16 bound units in one publication. Each
+binding must match the server, session, thread and execution version before
+and after inspection. The client rejects gaps, inferred links, branches,
+cycles and changed publications. Handle `BindingError` or an API failure
+by discarding the read and selecting a fresh capture. The provider supplies
+the relationship. DDB checks the stops. A successful read is historical and
+does not prevent a subsequent resume.
+
+To run the HTTP integration test, use a checkout containing installed debugger
+adapters and runtime providers. Set `DDB` to the built binary, `DDB_DAP` to
+a reviewed adapter file and `PYTHON` to an absolute interpreter path with
+debugpy installed. From this directory run
+`PYTHONPATH=src:../../core/tests python3 tests/live_runtime.py`. The test
+starts a real HTTP server and client, checks both request IDs, reads the linked
+stacks, resumes the server, rejects the expired read and verifies HTTP 204.
+
 ## Coordinate application tasks
 
 Use `from ddb_api.barrier import Coordinator` to connect to a backend with
