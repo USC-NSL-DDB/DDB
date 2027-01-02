@@ -40,6 +40,8 @@ impl Default for Args {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// List logical execution units and inspect a captured stack.
+    Runtime(crate::observe::runtime::Options),
     /// Follow an execution context through recorded or live relationships.
     Follow(crate::observe::events::follow::Options),
     /// Stream attributed execution events and capture matching target state.

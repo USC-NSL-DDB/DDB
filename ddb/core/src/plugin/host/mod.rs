@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::shutdown::ShutdownCtrl;
+use crate::{observe::runtime, shutdown::ShutdownCtrl};
 use duplex::Connection;
 use tokio::sync::watch;
 
@@ -298,14 +298,27 @@ impl InstalledProvider {
         connection: Arc<Connection>,
         package: &Package,
         release: &str,
-        spec: ProviderSpec,
+        mut spec: ProviderSpec,
     ) -> Result<(Self, StateSink)> {
         ensure!(
             spec.id.starts_with(&format!("{}.", package.id)),
             "provider outside plugin namespace"
         );
         ensure!(spec.actions.len() <= MAX_ACTIONS, "too many plugin actions");
-        let root = schema(format!("urn:ddb:{}:state", spec.id), &spec.state_schema)?;
+        let runtime = spec.state_schema.get("x-ddb-runtime").is_some();
+        let state_uri = if runtime {
+            ensure!(
+                package.protocol == 2 && spec.state_schema["x-ddb-runtime"] == 1,
+                "unsupported runtime protocol"
+            );
+            crate::observe::provider::validate_name(&spec.id)?;
+            spec.state_schema = runtime::schema();
+            runtime::prepare(&mut spec.state)?;
+            runtime::uri(&spec.id)
+        } else {
+            format!("urn:ddb:{}:state", spec.id)
+        };
+        let root = schema(state_uri, &spec.state_schema)?;
         let contract = validator(&spec.state_schema)?;
         ensure!(
             contract.is_valid(&spec.state),
@@ -380,6 +393,7 @@ impl InstalledProvider {
                 connection,
             },
             StateSink {
+                runtime,
                 contract,
                 sender,
                 seq: 0,
@@ -389,17 +403,21 @@ impl InstalledProvider {
 }
 
 struct StateSink {
+    runtime: bool,
     contract: jsonschema::Validator,
     sender: watch::Sender<ExtensionPayload>,
     seq: u64,
 }
 
 impl StateSink {
-    fn publish(&mut self, seq: u64, value: Value) -> Result<bool> {
+    fn publish(&mut self, seq: u64, mut value: Value) -> Result<bool> {
         ensure!(
             self.seq.checked_add(1) == Some(seq),
             "out of sequence publication"
         );
+        if self.runtime {
+            runtime::prepare(&mut value)?;
+        }
         ensure!(self.contract.is_valid(&value), "invalid plugin state");
         self.seq = seq;
         let next = Some(Payload::PayloadJson(value.to_string()));

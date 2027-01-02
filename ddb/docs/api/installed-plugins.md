@@ -5,6 +5,8 @@ DDB starts it as a local process and publishes its state, schemas and actions
 through API v2. A client can use any UI or no UI. Keep client credentials
 in the client. Application instrumentation, if needed, ships separately.
 
+See [runtime providers](runtime.md) to publish logical tasks, stacks and relationships.
+
 ## Package a provider
 
 This example uses Python 3.11 on Linux and the standalone

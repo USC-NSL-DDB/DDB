@@ -1,0 +1,90 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sample", "units", "links", "gaps", "stop_scope"],
+  "properties": {
+    "sample": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "incarnation", "target", "kind", "name", "state", "ref"],
+        "properties": {
+          "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+          "id": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "incarnation": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "target": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "kind": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 1024},
+          "state": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "thread": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "attributes": {
+            "type": "object",
+            "propertyNames": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+            "maxProperties": 64,
+            "additionalProperties": {"type": "string", "maxLength": 1024}
+          },
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["function"],
+              "properties": {
+                "function": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "file": {"type": "string", "minLength": 1, "maxLength": 1024},
+                "line": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "locals": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name"],
+                    "properties": {
+                      "name": {"type": "string", "minLength": 1, "maxLength": 1024},
+                      "value": {"type": "string", "maxLength": 1024},
+                      "unavailable": {"type": "string", "minLength": 1, "maxLength": 1024}
+                    },
+                    "oneOf": [{"required": ["value"]}, {"required": ["unavailable"]}]
+                  },
+                  "maxItems": 64
+                }
+              }
+            },
+            "maxItems": 64
+          },
+          "binding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["server", "session", "thread", "stop"],
+            "properties": {
+              "server": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+              "session": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+              "thread": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+              "stop": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"}
+            }
+          }
+        }
+      },
+      "maxItems": 256
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to", "kind"],
+        "properties": {
+          "from": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "to": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "kind": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+          "evidence": {"enum": ["observed", "inferred"]}
+        }
+      },
+      "maxItems": 512
+    },
+    "gaps": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}, "maxItems": 128},
+    "stop_scope": {"enum": ["none", "process"]}
+  }
+}
