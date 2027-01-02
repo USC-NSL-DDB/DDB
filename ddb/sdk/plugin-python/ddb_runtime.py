@@ -29,10 +29,22 @@ def snapshot(
         "stop_scope": stop_scope,
     }
     ids = set()
+    stops = set()
     for unit in value["units"]:
         for key in ("id", "incarnation", "target", "kind", "name", "state"):
             if not isinstance(unit.get(key), str) or not unit[key].strip():
                 raise ValueError(f"missing unit {key}")
+        if "binding" in unit:
+            binding = unit["binding"]
+            keys = ("server", "session", "thread", "stop")
+            if (stop_scope != "process" or not isinstance(binding, dict)
+                    or set(binding) != set(keys)
+                    or not all(isinstance(v, str) and v.strip() for v in binding.values())):
+                raise ValueError("expected a complete process stop binding")
+            key = tuple(binding[k] for k in keys)
+            if key in stops:
+                raise ValueError("ambiguous runtime stop")
+            stops.add(key)
         if unit["id"] in ids:
             raise ValueError("duplicate unit ID")
         ids.add(unit["id"])

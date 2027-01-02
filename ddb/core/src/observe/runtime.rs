@@ -22,6 +22,7 @@ pub(crate) fn schema() -> Value {
 pub(crate) fn prepare(value: &mut Value) -> Result<()> {
     let mut ids = BTreeSet::new();
     identifier(&value["sample"])?;
+    let process_stop = value["stop_scope"] == "process";
     let units = value
         .get_mut("units")
         .and_then(Value::as_array_mut)
@@ -36,10 +37,17 @@ pub(crate) fn prepare(value: &mut Value) -> Result<()> {
             identifier(thread)?;
         }
         if let Some(binding) = unit.get("binding") {
+            ensure!(process_stop, "native binding requires a process stop");
             for key in ["server", "session", "thread", "stop"] {
                 identifier(&binding[key])?;
             }
-            ensure!(stops.insert(binding.to_string()), "ambiguous runtime stop");
+            let key = ["server", "session", "thread", "stop"].map(|field| {
+                binding[field]
+                    .as_str()
+                    .expect("validated identifier")
+                    .to_owned()
+            });
+            ensure!(stops.insert(key), "ambiguous runtime stop");
         }
         ensure!(
             unit["name"].as_str().is_some_and(|s| !s.trim().is_empty()),
@@ -253,6 +261,16 @@ mod tests {
         assert!(resolve(&[first.clone(), first.clone()], key).is_err());
         assert!(resolve(&[second], key).is_err());
         assert!(prepare(&mut first).is_err());
+    }
+
+    #[test]
+    fn observation_only_units_cannot_claim_a_native_binding() {
+        let mut value = sample();
+        value["units"][0]["binding"] =
+            json!({"server":"s","session":"a","thread":"t","stop":"state@1"});
+        assert!(prepare(&mut value.clone()).is_ok());
+        value["stop_scope"] = json!("none");
+        assert!(prepare(&mut value).is_err());
     }
 
     #[test]

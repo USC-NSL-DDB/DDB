@@ -4,6 +4,22 @@ A worker can run multiple tasks on one OS thread. A task can also move to
 another thread. A runtime provider reports each task separately, including
 which process it observed and which data it could read.
 
+## Choose the right interface
+
+The debugger adapter owns a live process. For example, a Delve adapter can
+report a goroutine at a breakpoint. An authorized client uses ListThreads,
+GetExecutionState, ListFrames and ListVariables to inspect that stop. Recheck
+the execution version before publishing any values. Discard a capture if the
+thread, session, server instance or revision changed. Use Execute with a
+fresh execution guard to step the live process.
+
+A provider can publish that evidence as a runtime unit. It can also publish
+tasks without any debugger, such as a Ray task waiting in a queue. Use
+`stop_scope: process` for native stop bindings. The binding records the
+server, session, thread and execution state ID with revision (`id@revision`)
+at capture time. DDB checks shape and uniqueness. The provider is responsible
+for the evidence. A sample may outlive its stop and never grants control.
+
 ## Inspect a capture
 
 Set `DDB_API_TOKEN` to a read token. List the available units, copy the

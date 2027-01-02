@@ -23,6 +23,15 @@ class RuntimeTest(unittest.TestCase):
         self.unit["state"] = "done"
         self.assertEqual(result["units"][0]["state"], "ready")
 
+    def test_native_bindings_need_unique_process_stops(self):
+        binding = dict(server="server", session="worker", thread="one", stop="state@3")
+        unit = dict(self.unit, binding=binding)
+        snapshot(sample="1", units=[unit], stop_scope="process")
+        with self.assertRaises(ValueError):
+            snapshot(sample="2", units=[unit])
+        with self.assertRaises(ValueError):
+            snapshot(sample="3", units=[unit, dict(unit, id="8")], stop_scope="process")
+
     def test_rejects_ambiguous_or_unbounded_input(self):
         for args in (
             dict(units=[self.unit] * 2),
