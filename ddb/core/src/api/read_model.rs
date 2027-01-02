@@ -104,6 +104,7 @@ impl ApiQueries {
                 group,
                 selected_thread_id: session.current_context.map(|context| context.tid.value()),
                 in_custom_context: session.in_custom_context,
+                has_threads: session.has_threads,
                 all_threads_stopped: session.all_threads_stopped,
             });
         }
@@ -414,6 +415,7 @@ pub(crate) struct SessionView {
     pub(crate) group: SessionGroupView,
     pub(crate) selected_thread_id: Option<u64>,
     pub(crate) in_custom_context: bool,
+    pub(crate) has_threads: bool,
     pub(crate) all_threads_stopped: bool,
 }
 
